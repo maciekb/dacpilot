@@ -28,6 +28,7 @@ enum TransportArg {
     Auto,
     Ble,
     Usb,
+    Hybrid,
 }
 
 #[derive(Subcommand)]
@@ -79,6 +80,7 @@ async fn open_transport(arg: TransportArg) -> Result<ActiveTransport, Box<dyn st
             BleBtr17Transport::connect(Duration::from_secs(6)).await?,
         )),
         TransportArg::Usb => ActiveTransport::Usb(UsbBtr17Transport::connect()?),
+        TransportArg::Hybrid => ActiveTransport::connect_hybrid(Duration::from_secs(6)).await?,
     };
     Ok(t)
 }
@@ -155,7 +157,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
-                println!("=== {} ({:?}) ===", st.model, st.transport.unwrap());
+                let transport_label = if st.ble_control_linked {
+                    "USB + BLE".to_string()
+                } else {
+                    format!("{:?}", st.transport.unwrap())
+                };
+                println!("=== {} ({transport_label}) ===", st.model);
                 if let Some(name) = &st.device_name {
                     println!("  Device Name:       {name}");
                 }
@@ -316,7 +323,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Devices | Commands::InspectDfu { .. } => unreachable!(),
         Commands::InspectBle => {
-            let ActiveTransport::Ble(ble) = &transport else {
+            let (ActiveTransport::Ble(ble) | ActiveTransport::Hybrid { ble, .. }) = &transport
+            else {
                 return Err("inspect-ble requires BLE transport (--transport ble)".into());
             };
             let probes: &[(&str, u32, &[u8])] = &[

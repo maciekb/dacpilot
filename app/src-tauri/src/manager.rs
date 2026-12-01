@@ -75,7 +75,7 @@ impl DeviceConnection for ActiveTransportConnection {
 
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async {
-            if let ActiveTransport::Ble(b) = &self.0 {
+            if let ActiveTransport::Ble(b) | ActiveTransport::Hybrid { ble: b, .. } = &self.0 {
                 let _ = b.disconnect().await;
             }
             Ok(())

@@ -151,6 +151,20 @@ impl DeviceCommand {
         }
     }
 
+    /// True when this command targets PEQ / EQ preset state (routed to USB HID UAC PEQ in hybrid mode).
+    pub fn is_peq_command(&self) -> bool {
+        matches!(
+            self,
+            Self::SetEqEnabled { .. }
+                | Self::SetEqPreset { .. }
+                | Self::SetPeqBand { .. }
+                | Self::SetMasterGain { .. }
+                | Self::ApplyPeqBands { .. }
+                | Self::ResetEq
+                | Self::SaveUsbPeq
+        )
+    }
+
     /// Clamp and validate all parameters to exact wire-legal bounds.
     pub fn normalize(self) -> Result<Self, CommandError> {
         Ok(match self {

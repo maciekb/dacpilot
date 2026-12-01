@@ -315,4 +315,54 @@ describe("App over DacClient seam", () => {
       expect(client.commands).toContainEqual({ type: "set_eq_preset", id: 160 });
     });
   });
+
+  it("renders hybrid USB + BLE badge, USB PEQ selector, and Device tab when BLE control is linked", async () => {
+    const hybridCaps: DeviceCapabilities = {
+      ...makeBleCapabilities(),
+      has_bluetooth_codec: false,
+      has_usb_audio_stream: true,
+      has_eq_switch: false,
+      peq_needs_save_to_dac: true,
+    };
+    const hybridState: DeviceState = {
+      ...EMPTY_STATE,
+      connected: true,
+      driver_id: "fiio-btr17",
+      transport: "usb_hid",
+      ble_control_linked: true,
+      model: "FiiO BTR17",
+      capabilities: hybridCaps,
+      volume: 54,
+      gain: "low",
+      dac_filter: 0,
+      eq_enabled: false,
+      eq_preset: 0,
+      battery_percent: 80,
+      display: {
+        codec_label: "—",
+        usb_stream_label: "96 kHz / 16-bit",
+        active_eq_preset_label: "OFF",
+        dac_filter_name: "Minimum phase",
+        sections: {
+          overview_audio: true,
+          quick_device_strip: true,
+          peq_tab: true,
+          device_tab: true,
+          display_power_card: true,
+          audio_card: true,
+          bt_buttons_card: true,
+          danger_zone: true,
+        },
+      },
+    };
+    const client = new FakeDacClient(hybridState);
+    render(<App client={client} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("USB + BLE · 96 kHz / 16-bit")).toBeTruthy();
+    });
+    expect(screen.getByRole("tab", { name: "Device" })).toBeTruthy();
+    expect(screen.getByLabelText("DAC Filter")).toBeTruthy();
+    expect(screen.getByLabelText("USB PEQ Preset")).toBeTruthy();
+  });
 });

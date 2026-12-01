@@ -95,7 +95,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
               <span className="pill" data-status={pillStatus}>
                 {state.connected
                   ? isUsb
-                    ? `USB · ${state.display.usb_stream_label}`
+                    ? `${state.ble_control_linked ? "USB + BLE" : "USB"} · ${state.display.usb_stream_label}`
                     : `BLE · ${state.display.codec_label}`
                   : state.stale
                     ? `${state.model} · Stale${settings.auto_switch ? " · Reconnecting…" : ""}`
@@ -337,7 +337,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                       </div>
                     )}
 
-                    {(!caps || caps.has_eq_switch) && (
+                    {!caps || caps.has_eq_switch ? (
                       <div className="row overview-eq-row">
                         <span className="label">Equalizer</span>
                         <div className="actions">
@@ -365,7 +365,28 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                           />
                         </div>
                       </div>
-                    )}
+                    ) : isUsb && caps?.has_peq ? (
+                      <div className="row overview-eq-row">
+                        <span className="label">USB PEQ Preset</span>
+                        <div className="actions">
+                          <select
+                            aria-label="USB PEQ Preset"
+                            disabled={!canControl || busy}
+                            value={state.eq_preset ?? 0}
+                            onChange={(e) =>
+                              void sendCommand({ type: "set_eq_preset", id: Number(e.target.value) })
+                            }
+                          >
+                            <option value={0}>OFF</option>
+                            {usbPresets.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 </article>
               ) : (

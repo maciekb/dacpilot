@@ -111,6 +111,7 @@ struct WatcherShared {
     enabled: AtomicBool,
     ble_connected: AtomicBool,
     usb_connected: AtomicBool,
+    wants_ble_companion: AtomicBool,
     wake: Notify,
 }
 
@@ -145,6 +146,7 @@ impl DeviceWatcher {
             enabled: AtomicBool::new(initial_enabled),
             ble_connected: AtomicBool::new(false),
             usb_connected: AtomicBool::new(false),
+            wants_ble_companion: AtomicBool::new(false),
             wake: Notify::new(),
         });
 
@@ -200,11 +202,12 @@ impl DeviceWatcher {
                     }
                 }
 
-                // When USB is absent and BLE is not already connected, probe BLE with backoff.
-                if !last_usb_present
-                    && !shared_bg.ble_connected.load(Ordering::Relaxed)
-                    && Instant::now() >= next_ble_probe
-                {
+                // Probe BLE when USB is absent, or when a dual-transport USB session wants
+                // a concurrent BLE GATT control side-channel (`USB + BLE`).
+                let should_probe_ble = (!last_usb_present
+                    || shared_bg.wants_ble_companion.load(Ordering::Relaxed))
+                    && !shared_bg.ble_connected.load(Ordering::Relaxed);
+                if should_probe_ble && Instant::now() >= next_ble_probe {
                     match probe.probe_ble(timing.ble_scan_timeout).await {
                         Ok(true) => {
                             ble_backoff.reset();
@@ -251,6 +254,18 @@ impl DeviceWatcher {
     pub fn set_usb_connected(&self, connected: bool) {
         let prev = self.shared.usb_connected.swap(connected, Ordering::Relaxed);
         if !connected && prev {
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Allow BLE discovery probes even while USB is connected so dual-transport DACs
+    /// (e.g. BTR17 in PC mode) can link a BLE GATT control side-channel.
+    pub fn set_wants_ble_companion(&self, wants: bool) {
+        let prev = self
+            .shared
+            .wants_ble_companion
+            .swap(wants, Ordering::Relaxed);
+        if wants && !prev {
             self.shared.wake.notify_one();
         }
     }
@@ -396,5 +411,34 @@ mod tests {
         while rx.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn watcher_probes_ble_companion_while_usb_connected() {
+        let probe = FakeProbe::new(true, true);
+        let (watcher, mut rx) =
+            DeviceWatcher::start_with_probe(true, probe.clone(), fast_timing());
+
+        let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(first, Some(WatchEvent::UsbAttached));
+        watcher.set_usb_connected(true);
+        assert_eq!(probe.ble_calls.load(Ordering::Relaxed), 0);
+
+        // Request BLE companion side-channel while USB remains connected -> BleAvailable fires
+        watcher.set_wants_ble_companion(true);
+        let companion = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(companion, Some(WatchEvent::BleAvailable));
+
+        // Once BLE companion is linked, BLE probing stops
+        watcher.set_ble_connected(true);
+        watcher.set_wants_ble_companion(false);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let calls_after = probe.ble_calls.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(probe.ble_calls.load(Ordering::Relaxed), calls_after);
     }
 }
