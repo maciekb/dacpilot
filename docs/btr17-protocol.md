@@ -146,7 +146,7 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 | Włącznik EQ (`eqSwitch`) | `0x030101` | `0x130101` | `0`: OFF, `1`: ON |
 | Aktywny preset (`eqPreset`) | `0x030401` | `0x130401` | ID z `eqMap` (`0..6`, `160..169`, `240`) |
 | Nazwa presetu (`editEqName`) | `0x030c01` | `0x130c01` | Na BTR17 FW v1.28 `GET` zwraca timeout dla `[0,10]`/`[160,10]` |
-| Pasma PEQ (`eqBand`) | `0x030d01` | `0x130d01` | Zweryfikowane na żywo: `GET` z `[start, count]` (np. `[0, 10]`) zwraca 10 ramek po 9 B: `[seq, band_idx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]` (`05 05 00 00 03 e8 00 47 00` = 1000 Hz, 0.0 dB, Q=0.71, PK) |
+| Pasma PEQ (`eqBand`) | `0x030d01` | `0x130d01` | Zweryfikowane na żywo (`GET` + `SET` na `USER1..10`): `GET` z `[start, count]` (np. `[0, 10]`) zwraca 10 ramek po 9 B: `[seq, band_idx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]` (`05 05 00 00 03 e8 00 47 00` = 1000 Hz, 0.0 dB, Q=0.71, PK). Na `Bypass` (`240`) i presetach fabrycznych (`0..6`) `SET` zwraca timeout (presety read-only). |
 | Master Gain (`masterGain`) | `0x030e01` | `0x130e01` | Zweryfikowane na żywo: 2 B `i16 BE` (`dB × 10`, np. `00 00` = `0.0 dB`) |
 | Reset EQ (`eqResetCmd`) | — | `0x130f01` | Reset bieżącego presetu |
 
@@ -195,7 +195,7 @@ Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raport
 ---
 
 ## 5. Elementy otwarte / do weryfikacji przy zapisie i na kolejnych modelach
-1. Zapis `SET` na żywym BTR17 v1.28 dla komend wielobajtowych zweryfikowanych dotąd przez `GET`: `0x130d01` (`eqBand`), `0x120601` (`channel_balance`), `0x140301` (`distortion_compensation`) oraz `0x180101` (`device_name`).
+1. Zapis `SET` na żywym BTR17 v1.28 dla pozostałych komend wielobajtowych zweryfikowanych dotąd przez `GET`: `0x120601` (`channel_balance`), `0x140301` (`distortion_compensation`) oraz `0x180101` (`device_name`). (`0x130d01` `eqBand` zweryfikowane na żywo na slotach `USER1..10`.)
 2. `0x030c01` (`editEqName`) zwraca timeout dla payloadów `[]`, `[160]`, `[0, 10]`, `[160, 10]`, `[0, 1]` na BTR17 FW v1.28 — jeśli firmware obsługuje własne nazwy presetów, wymaga innego argumentu.
 3. Weryfikacja sprzętowa pozostałych rodzin zarejestrowanych w `DriverRegistry` (`BT_GAIA_V3_1`, czyste dongle FiiO USB HID `KA17`/`KA15`/`QX13`/`JA11`, starsze GAIA v1/v2 `K9`/`BTA30 Pro`/`BTR5`, `Qudelix-5K`) — w tym dokładnych map `VID/PID` i kodów komend.
 *(Odczyt próbkowania i głębi bitowej w trybie USB został rozwiązany przez OS Audio API w `crates/dacpilot-transport/src/os_audio.rs`: CoreAudio / WASAPI / ALSA).*

@@ -51,3 +51,4 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 
 - Write colors in `oklch()` (hue `none` for grays/white/black) with `light-dark()` tokens and `color-mix(in oklch, ...)`.
 - Use CSS logical properties (`inline`/`block`), fluid `clamp()` tokens, `:focus-visible` outlines, `:active` feedback, `overflow: clip`, and gate `:hover` inside `@media (hover: hover) and (pointer: fine)`.
+- Use `ToggleSwitch` (`role="switch"`) for binary ON/OFF settings; reserve `.segmented` controls for multi-option choices (e.g., Gain, Volume Steps, Screen Rotation, UAC Mode).
