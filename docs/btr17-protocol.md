@@ -176,8 +176,10 @@ Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raport
 *(Zweryfikowane na żywo read-only na BTR17 w trybie PC + zestawione z `sc_config_default.db` dla KA15/QX13 i `fiiocontrol-oss`).*
 
 > **Ważne zachowanie sprzętowe (seen na żywo):**
+> * macOS udostępnia dwie kolekcje HID dla interfejsu 4. Wybierz `UsagePage=0x01` i `Usage=0x00`. W Linux `hidraw` użyj numeru interfejsu 4, jeśli `UsagePage=0x00`.
 > * Przed/pomiędzy właściwymi odpowiedziami `07 bb 0b ...` BTR17 wysyła puste pakiety `07 00 00 ...` — klient HID musi je pomijać i czytać w pętli aż do właściwej ramki z nagłówkiem `0xBB 0x0B`.
 > * Komendy spoza UAC PEQ (`0x01`–`0x10`, np. głośność, gain, filtr, jasność) zwracają po USB HID puste wartości `0x00` (nie są przekazywane z QCC5181 przez XMOS). Pełna telemetria i sterowanie systemowe działa przez BLE, natomiast USB HID służy do **UAC PEQ**.
+> * Na BTR17 v1.28 odczyt `CMD 26` zwraca `0x00`. DacPilot wyznacza stan PEQ na podstawie `CMD 22`. Wartości `0` (OFF) i `240` (Bypass) oznaczają wyłączone PEQ. Przy presecie `0` pomiń `CMD 21` i `CMD 23`, ponieważ urządzenie na nie wtedy nie odpowiada.
 
 ### Format ramki (payload 32 B po bajcie `0x07`)
 * **GET (odczyt):** `[0xBB, 0x0B, 0x00, 0x00, CMD, LEN, PAYLOAD..., 0x00, 0xEE]` (dopełnione zerami do 32 B)
@@ -185,12 +187,12 @@ Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raport
 
 | CMD | Kierunek | Payload / Odpowiedź na żywo | Opis |
 |---|---|---|---|
-| `21` (`0x15`) | GET / SET | GET: `[bandIdx]` · SET/RSP: `[bandIdx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]` (`LEN=8`) | Pasma PEQ (`gain = dB*10`, `freq = Hz`, `Q = Q*100`, `type = 0:PK, 1:LSC, 2:HSC`); przy wyłączonym UAC PEQ (`preset=0`) urządzenie nie zwraca pasm (**seen**) |
-| `22` (`0x16`) | GET / SET | Zweryfikowane na żywo: `07 bb 0b 00 00 16 01 00 00 ee` → `0x00` | Aktywny preset UAC PEQ (`0`: OFF, `160..169`: `USER1..10`) |
+| `21` (`0x15`) | GET / SET | GET: `[bandIdx]` · SET/RSP: `[bandIdx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]` (`LEN=8`) | Pasma PEQ (`gain = dB*10`, `freq = Hz`, `Q = Q*100`, `type = 0:PK, 1:LSC, 2:HSC`) |
+| `22` (`0x16`) | GET / SET | Zweryfikowane na żywo: `07 bb 0b 00 00 16 01 00 00 ee` → `0x00` | Aktywny preset UAC PEQ. Zakres `160..169` odpowiada slotom `USER1..10`. |
 | `23` (`0x17`) | GET / SET | `[gain_hi, gain_lo]` (`LEN=2`, i16 BE = `dB * 10`) | Master Gain UAC PEQ (`-24.0..+12.0 dB`) |
 | `24` (`0x18`) | GET | Zweryfikowane na żywo: `07 bb 0b 00 00 18 01 0a 00 ee` → **`10`** | Liczba pasm UAC PEQ (`0x0A` = 10) |
 | `25` (`0x19`) | SET | `[0xA1]` (`LEN=1`) | Zapis konfiguracji PEQ do pamięci nieulotnej DAC |
-| `26` (`0x1A`) | GET / SET | `[0|1]` | Włącznik UAC PEQ (`eqSwitch`) |
+| `26` (`0x1A`) | GET / SET | `[0]` lub `[1]` | Pole `eqSwitch`. Ograniczenie odczytu na BTR17 opisano powyżej. |
 
 ---
 

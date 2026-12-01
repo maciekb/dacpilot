@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  pull_request:
   workflow_call:
   workflow_dispatch:
 
@@ -11,8 +12,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  docs:
+    name: Documentation
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install CLI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+
+      - name: Check documentation against the CLI
+        env:
+          DOCS_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          cargo build --locked --bin dacpilot
+          python3 scripts/check-docs.py --cli target/debug/dacpilot --base "$DOCS_BASE"
+
   check:
     name: Build, Test & Clippy (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

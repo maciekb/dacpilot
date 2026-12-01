@@ -7,11 +7,11 @@ DacPilot monitors and controls USB and Bluetooth DAC/AMP hardware from a desktop
 ### Hardware & Protocol
 
 **Device**:
-A physical DAC/AMP unit connected to the host over a single active **Transport**.
+A physical DAC/AMP unit that can communicate with the host over one or more **Transports**.
 _Avoid_: Hardware, dongle, peripheral
 
 **Transport**:
-The physical communication channel currently carrying control and telemetry traffic to a **Device** (Bluetooth Low Energy or USB HID).
+One channel for control or telemetry between the host and a **Device** (Bluetooth Low Energy or USB HID).
 _Avoid_: Link, connection, mode
 
 **Protocol Family**:
@@ -23,7 +23,7 @@ The model-specific descriptor that identifies a **Device**, binds it to a **Prot
 _Avoid_: Model definition, descriptor, handler
 
 **Capabilities**:
-The feature matrix declaring which controls, telemetry fields, and EQ operations a **Device** exposes on its active **Transport**.
+The controls, telemetry fields, and EQ operations available for a **Device** through its active **Transports**.
 _Avoid_: Feature flags, permissions, support mask
 
 **Device Catalog**:
