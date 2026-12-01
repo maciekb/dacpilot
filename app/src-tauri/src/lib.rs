@@ -23,7 +23,12 @@ use crate::settings::AppSettings;
 async fn get_catalog(state: State<'_, Arc<SessionManager>>) -> Result<DeviceCatalog, String> {
     let ds = state.get_state().await;
     let driver = DriverRegistry::global().resolve_or_default(ds.driver_id.as_deref());
-    Ok(driver.catalog(ds.transport))
+    let mut catalog = driver.catalog(ds.transport);
+    if let Some(caps) = ds.capabilities {
+        catalog.default_flat_bands =
+            dacpilot_protocol::default_flat_bands_for_count(caps.peq_bands);
+    }
+    Ok(catalog)
 }
 
 #[tauri::command]
@@ -65,9 +70,10 @@ async fn refresh_state(state: State<'_, Arc<SessionManager>>) -> Result<DeviceSt
 #[tauri::command]
 async fn execute_device_command(
     command: DeviceCommand,
+    target: Option<session::PeqTarget>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<DeviceState, String> {
-    state.execute_command(command).await
+    state.execute_checked(command, target).await
 }
 
 #[tauri::command]
@@ -111,9 +117,10 @@ fn delete_profile(id: String, app: AppHandle) -> Result<Vec<HeadphoneProfile>, S
 #[tauri::command]
 async fn apply_profile(
     profile: HeadphoneProfile,
+    target: Option<session::PeqTarget>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<DeviceState, String> {
-    state.apply_headphone_profile(profile).await
+    state.apply_profile_checked(profile, target).await
 }
 
 #[tauri::command]

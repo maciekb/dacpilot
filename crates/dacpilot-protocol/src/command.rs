@@ -13,6 +13,10 @@ use crate::fiio_gaia_v3::{
 pub enum CommandError {
     #[error("Bluetooth device name cannot be empty")]
     EmptyDeviceName,
+    #[error("PEQ band index {index} exceeds the device layout ({slots} slots)")]
+    BandOutsideLayout { index: u8, slots: u8 },
+    #[error("duplicate PEQ band index {0}")]
+    DuplicateBand(u8),
     #[error("command '{0}' is not supported by active device capabilities")]
     UnsupportedByCapabilities(&'static str),
 }
@@ -258,7 +262,7 @@ impl DeviceCommand {
             Self::SetPeqBand { .. }
             | Self::SetMasterGain { .. }
             | Self::ApplyPeqBands { .. }
-            | Self::ResetEq => caps.has_peq,
+            | Self::ResetEq => caps.has_peq && caps.peq_bands > 0,
             Self::SaveUsbPeq => caps.has_peq && caps.peq_needs_save_to_dac,
             Self::SetBrightness { .. }
             | Self::SetScreenTimeout { .. }
@@ -282,7 +286,35 @@ impl DeviceCommand {
         if !self.is_supported_by(caps) {
             return Err(CommandError::UnsupportedByCapabilities(self.name()));
         }
-        self.normalize()
+        let mut command = self.normalize()?;
+        let slots = caps.peq_bands;
+        match &mut command {
+            Self::SetPeqBand { band } if band.index >= slots => {
+                return Err(CommandError::BandOutsideLayout {
+                    index: band.index,
+                    slots,
+                });
+            }
+            Self::ApplyPeqBands { bands, .. } => {
+                let mut layout = crate::peq::default_flat_bands_for_count(slots);
+                let mut previous = None;
+                for band in bands.drain(..) {
+                    let index = band.index;
+                    if previous == Some(index) {
+                        return Err(CommandError::DuplicateBand(index));
+                    }
+                    previous = Some(index);
+                    if let Some(slot) = layout.get_mut(usize::from(index)) {
+                        *slot = band;
+                    } else if band.gain_db != 0.0 {
+                        return Err(CommandError::BandOutsideLayout { index, slots });
+                    }
+                }
+                *bands = layout;
+            }
+            _ => {}
+        }
+        Ok(command)
     }
 
     /// Apply this (already normalized) command optimistically to `DeviceState`.

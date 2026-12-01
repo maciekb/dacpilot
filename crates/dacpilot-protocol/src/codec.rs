@@ -1200,6 +1200,65 @@ mod tests {
     use crate::driver::DriverRegistry;
 
     #[test]
+    fn imported_profiles_fit_the_active_usb_plan_and_state() {
+        let input = "Filter 1: ON PK Fc 100 Hz Gain 2 dB Q 1.0\n".repeat(5);
+        let profile = crate::parse_autoeq_txt(&input, "Five filters").unwrap();
+        let json = crate::export_peq_json(&profile).unwrap();
+        for parsed in [
+            profile,
+            crate::parse_peq_json(&json, "Five filters").unwrap(),
+        ] {
+            for (driver_id, slots) in [("fiio-ja11", 5), ("fiio-btr17", 10)] {
+                let driver = DriverRegistry::global().by_id(driver_id).unwrap();
+                let caps = driver.capabilities(crate::TransportKind::UsbHid);
+                let plan = usb_encode_command(
+                    ProtocolFamily::FiioUsbHid,
+                    &caps,
+                    DeviceCommand::ApplyPeqBands {
+                        master_gain_db: -2.0,
+                        bands: parsed.bands.clone(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(plan.steps.len(), slots + 1);
+                let mut state = DeviceState::default();
+                plan.normalized.apply_optimistic(&mut state);
+                assert_eq!(state.peq_bands.len(), slots);
+                assert_eq!(state.peq_bands[..5], parsed.bands);
+                assert!(state.peq_bands[5..].iter().all(|band| band.gain_db == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn reject_unsupported_active_filters_and_accept_legacy_flat_padding() {
+        let caps = DriverRegistry::global()
+            .by_id("fiio-ja11")
+            .unwrap()
+            .capabilities(crate::TransportKind::UsbHid);
+        let apply = |bands| {
+            DeviceCommand::ApplyPeqBands {
+                master_gain_db: -2.0,
+                bands,
+            }
+            .prepare(&caps)
+        };
+        let legacy = crate::default_flat_bands();
+        assert!(apply(legacy.clone()).is_ok());
+        assert!(DeviceCommand::SetPeqBand {
+            band: legacy[5].clone()
+        }
+        .prepare(&caps)
+        .is_err());
+        assert!(apply(vec![legacy[0].clone(), legacy[0].clone()]).is_err());
+        let mut input = "Filter 1: ON PK Fc 100 Hz Gain 0 dB Q 1.0\n".repeat(10);
+        input.push_str("Filter 11: ON PK Fc 900 Hz Gain -4 dB Q 1.0");
+        let eleven = crate::parse_autoeq_txt(&input, "Active eleventh filter").unwrap();
+        assert_eq!(eleven.bands.len(), 11);
+        assert!(apply(eleven.bands).is_err());
+    }
+
+    #[test]
     fn v3_1_and_legacy_plans_respect_desktop_capabilities() {
         // K19 is a desktop V3.1 unit without battery or car mode
         let k19 = DriverRegistry::global().by_id("fiio-k19").unwrap();

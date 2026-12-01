@@ -21,6 +21,8 @@ pub struct PeqProfileData {
 pub enum PeqParseError {
     #[error("no valid PEQ filters found")]
     EmptyFilters,
+    #[error("too many PEQ bands for the profile format")]
+    TooManyBands,
     #[error("invalid JSON profile: {0}")]
     InvalidJson(String),
 }
@@ -32,7 +34,7 @@ pub fn default_flat_bands() -> Vec<PeqBand> {
 
 /// Build default flat PEQ bands for an arbitrary driver band count (e.g. 5, 10, 20).
 pub fn default_flat_bands_for_count(count: u8) -> Vec<PeqBand> {
-    let n = count.clamp(1, 31) as usize;
+    let n = usize::from(count);
     if n == BTR17_MAX_PEQ_BANDS {
         return BTR17_DEFAULT_FREQS
             .iter()
@@ -67,7 +69,7 @@ pub fn default_flat_bands_for_count(count: u8) -> Vec<PeqBand> {
         .collect()
 }
 
-/// Parse an AutoEQ / EqualizerAPO `.txt` profile into up to 10 BTR17-compatible PEQ bands.
+/// Parse an AutoEQ / EqualizerAPO `.txt` profile without assuming a target device layout.
 ///
 /// Supported lines:
 /// - `Preamp: -4.2 dB`
@@ -149,33 +151,20 @@ pub fn parse_autoeq_txt(text: &str, name: impl Into<String>) -> Result<PeqProfil
         }
 
         if let (Some(f), Some(g)) = (freq_hz, gain_db) {
-            if parsed_bands.len() < BTR17_MAX_PEQ_BANDS {
-                let idx = parsed_bands.len() as u8;
-                parsed_bands.push(PeqBand {
-                    index: idx,
-                    freq_hz: f,
-                    gain_db: (g * 10.0).round() / 10.0,
-                    q: (q.unwrap_or(0.71) * 100.0).round() / 100.0,
-                    filter_type,
-                });
-            }
+            let index =
+                u8::try_from(parsed_bands.len()).map_err(|_| PeqParseError::TooManyBands)?;
+            parsed_bands.push(PeqBand {
+                index,
+                freq_hz: f,
+                gain_db: (g * 10.0).round() / 10.0,
+                q: (q.unwrap_or(0.71) * 100.0).round() / 100.0,
+                filter_type,
+            });
         }
     }
 
     if parsed_bands.is_empty() {
         return Err(PeqParseError::EmptyFilters);
-    }
-
-    // Pad unused slots with flat bands so all 10 hardware slots are cleanly overwritten on apply.
-    while parsed_bands.len() < BTR17_MAX_PEQ_BANDS {
-        let idx = parsed_bands.len();
-        parsed_bands.push(PeqBand {
-            index: idx as u8,
-            freq_hz: BTR17_DEFAULT_FREQS[idx],
-            gain_db: 0.0,
-            q: 0.71,
-            filter_type: PeqFilterType::Pk,
-        });
     }
 
     Ok(PeqProfileData {
@@ -229,8 +218,6 @@ impl FilterTypeWire {
 
 #[derive(Debug, Deserialize)]
 struct FlexibleJsonBand {
-    #[serde(alias = "band", alias = "id")]
-    index: Option<u8>,
     #[serde(alias = "frequency", alias = "freq", alias = "fc")]
     freq_hz: f32,
     #[serde(alias = "gain")]
@@ -258,13 +245,16 @@ pub fn parse_peq_json(json: &str, fallback_name: impl Into<String>) -> Result<Pe
         return Err(PeqParseError::EmptyFilters);
     }
 
-    let mut bands: Vec<PeqBand> = raw
+    if raw.bands.len() > usize::from(u8::MAX) + 1 {
+        return Err(PeqParseError::TooManyBands);
+    }
+    // The portable JSON format uses array order, including for older numbered filters.
+    let bands: Vec<PeqBand> = raw
         .bands
         .into_iter()
-        .take(BTR17_MAX_PEQ_BANDS)
         .enumerate()
         .map(|(i, b)| PeqBand {
-            index: b.index.unwrap_or(i as u8),
+            index: i as u8,
             freq_hz: b.freq_hz.round().clamp(20.0, 20_000.0) as u16,
             gain_db: (b.gain_db.clamp(-12.0, 12.0) * 10.0).round() / 10.0,
             q: (b.q.unwrap_or(0.71).clamp(0.1, 20.0) * 100.0).round() / 100.0,
@@ -274,21 +264,6 @@ pub fn parse_peq_json(json: &str, fallback_name: impl Into<String>) -> Result<Pe
                 .unwrap_or(PeqFilterType::Pk),
         })
         .collect();
-
-    // Ensure sequential 0..10 indices for BTR17
-    for (i, b) in bands.iter_mut().enumerate() {
-        b.index = i as u8;
-    }
-    while bands.len() < BTR17_MAX_PEQ_BANDS {
-        let idx = bands.len();
-        bands.push(PeqBand {
-            index: idx as u8,
-            freq_hz: BTR17_DEFAULT_FREQS[idx],
-            gain_db: 0.0,
-            q: 0.71,
-            filter_type: PeqFilterType::Pk,
-        });
-    }
 
     Ok(PeqProfileData {
         name: raw
@@ -385,7 +360,7 @@ Filter 4: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.70
         let prof = parse_autoeq_txt(sample, "HD600 Harman").unwrap();
         assert_eq!(prof.name, "HD600 Harman");
         assert!((prof.preamp_db + 4.2).abs() < 0.01);
-        assert_eq!(prof.bands.len(), 10);
+        assert_eq!(prof.bands.len(), 3);
         assert_eq!(prof.bands[0].filter_type, PeqFilterType::Lsc);
         assert_eq!(prof.bands[0].freq_hz, 105);
         assert!((prof.bands[0].gain_db - 3.5).abs() < 0.01);
@@ -414,7 +389,7 @@ Filter 4: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.70
         let prof = parse_peq_json(json, "Fallback").unwrap();
         assert_eq!(prof.name, "Arya Stealth");
         assert!((prof.preamp_db + 2.5).abs() < 0.01);
-        assert_eq!(prof.bands.len(), 10);
+        assert_eq!(prof.bands.len(), 2);
         assert_eq!(prof.bands[0].filter_type, PeqFilterType::Lsc);
         assert_eq!(prof.bands[1].freq_hz, 2000);
 

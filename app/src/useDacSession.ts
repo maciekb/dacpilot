@@ -51,7 +51,6 @@ export function useDacSession(client: DacClient): DacSession {
 
   useEffect(() => {
     let active = true;
-    client.getCatalog().then((c) => active && setCatalog(c)).catch(() => {});
     client.getState().then((s) => active && setState(s)).catch(() => {});
     client.getAppSettings().then((s) => active && setSettings(s)).catch(() => {});
     client.listProfiles().then((p) => active && setProfiles(p)).catch(() => {});
@@ -97,7 +96,7 @@ export function useDacSession(client: DacClient): DacSession {
     return () => {
       active = false;
     };
-  }, [client, state.driver_id, state.transport]);
+  }, [client, state.driver_id, state.transport, state.capabilities?.peq_bands]);
 
   const runCmd = useCallback(async <T,>(fn: () => Promise<T>, onOk?: (res: T) => void) => {
     setBusy(true);

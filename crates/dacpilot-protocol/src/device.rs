@@ -295,6 +295,9 @@ pub struct DeviceDisplay {
 /// Device-agnostic snapshot of a connected DAC/AMP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
+    /// Desktop Session connection generation, used to invalidate pending PEQ edits.
+    #[serde(default)]
+    pub session_generation: u64,
     pub connected: bool,
     /// True when the transport disconnected and the displayed fields are the last known values.
     #[serde(default)]

@@ -63,6 +63,7 @@ impl UsbRawLink for HidapiRawLink {
 type AudioFormatReader = Box<dyn Fn(&dyn DeviceDriver) -> Option<UsbAudioFormat> + Send + Sync>;
 
 pub struct UsbBtr17Transport {
+    identity: Option<crate::DeviceIdentity>,
     driver: &'static dyn DeviceDriver,
     link: Box<dyn UsbRawLink>,
     io_lock: Mutex<()>,
@@ -99,6 +100,7 @@ impl UsbBtr17Transport {
             link,
             io_lock: Mutex::new(()),
             audio_reader,
+            identity: None,
             detected_band_count: AtomicU8::new(initial_bands),
             enable_pacing,
         }
@@ -109,7 +111,11 @@ impl UsbBtr17Transport {
     }
 
     pub fn capabilities(&self) -> DeviceCapabilities {
-        self.driver.capabilities(TransportKind::UsbHid)
+        let mut caps = self.driver.capabilities(TransportKind::UsbHid);
+        if caps.has_peq {
+            caps.peq_bands = self.detected_band_count.load(Ordering::Relaxed);
+        }
+        caps
     }
 
     fn protocol(&self) -> Result<ProtocolFamily, TransportError> {
@@ -141,14 +147,33 @@ impl UsbBtr17Transport {
         let device = target
             .open_device(&api)
             .map_err(|e| TransportError::Usb(e.to_string()))?;
-        Ok(Self::from_raw_link(
+        let mut transport = Self::from_raw_link(
             driver,
             Box::new(HidapiRawLink {
                 device: Mutex::new(device),
             }),
             Box::new(query_usb_audio_format_for_driver),
             true,
-        ))
+        );
+        if caps.benefits_from_ble_companion() {
+            if let Some(serial) = target.serial_number() {
+                let matches = api
+                    .device_list()
+                    .filter(|info| {
+                        match_usb_driver(info).is_some_and(|other| other.id() == driver.id())
+                            && info.serial_number().map(str::trim) == Some(serial.trim())
+                    })
+                    .count();
+                if matches == 1 {
+                    transport.identity = crate::DeviceIdentity::from_serial(driver.id(), serial);
+                }
+            }
+        }
+        Ok(transport)
+    }
+
+    pub fn companion_identity(&self) -> Option<&crate::DeviceIdentity> {
+        self.identity.as_ref()
     }
 
     pub fn is_present() -> bool {
@@ -225,10 +250,7 @@ impl UsbBtr17Transport {
         {
             apply_usb_event(&mut tmp, ev);
             if preset != 0 {
-                let count = self
-                    .detected_band_count
-                    .load(Ordering::Relaxed)
-                    .max(caps.peq_bands.max(1));
+                let count = caps.peq_bands;
                 self.read_peq_details_into(&mut tmp, count);
             }
         }
@@ -270,6 +292,7 @@ impl UsbBtr17Transport {
                 if (1..=16).contains(&cnt) {
                     band_count = cnt;
                     self.detected_band_count.store(cnt, Ordering::Relaxed);
+                    st.capabilities = Some(self.capabilities());
                 }
             }
 
@@ -487,6 +510,9 @@ mod tests {
         // Initial full state detects 3 bands, preset 0 -> OFF
         let mut st = usb.read_full_state().unwrap();
         assert_eq!(st.eq_preset, Some(0));
+
+        assert_eq!(usb.capabilities().peq_bands, 3);
+        assert_eq!(st.capabilities.as_ref().unwrap().peq_bands, 3);
 
         // Hardware preset switches to USER1 (160) -> live poll fetches exact detected 3 bands
         preset_state.store(160, Ordering::Relaxed);

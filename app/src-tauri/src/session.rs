@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,9 @@ use dacpilot_protocol::{
     CommandOutcome, DangerAction, DeviceCapabilities, DeviceCommand, DeviceState, GainLevel,
     HeadphoneProfile, TransportKind,
 };
-use dacpilot_transport::{protocol_tracer, DeviceWatcher, NowPlayingInfo, WatchEvent};
+use dacpilot_transport::{
+    protocol_tracer, DeviceIdentity, DeviceWatcher, NowPlayingInfo, WatchEvent,
+};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 
 use crate::settings::AppSettings;
@@ -34,8 +36,19 @@ impl ConnectMode {
 
 /// Hardware transport seam consumed by `SessionManager` (production `ActiveTransport` or test fake).
 pub trait DeviceConnection: Send + Sync {
+    fn identity(&self) -> Option<&DeviceIdentity> {
+        None
+    }
     fn kind(&self) -> TransportKind;
     fn capabilities(&self) -> DeviceCapabilities;
+    fn usb_companion_identity(&self) -> Option<&DeviceIdentity> {
+        if self.kind() == TransportKind::UsbHid && self.capabilities().benefits_from_ble_companion()
+        {
+            self.identity()
+        } else {
+            None
+        }
+    }
     fn read_full_state(&self) -> BoxFuture<'_, Result<DeviceState, String>>;
     fn read_live_telemetry<'a>(
         &'a self,
@@ -54,7 +67,14 @@ pub trait DeviceConnection: Send + Sync {
 
 /// Factory seam opening a `DeviceConnection` for a requested `ConnectMode`.
 pub trait DeviceConnector: Send + Sync {
-    fn connect(&self, mode: ConnectMode) -> BoxFuture<'_, Result<Box<dyn DeviceConnection>, String>>;
+    fn connect(
+        &self,
+        mode: ConnectMode,
+    ) -> BoxFuture<'_, Result<Box<dyn DeviceConnection>, String>>;
+    fn connect_companion<'a>(
+        &'a self,
+        usb: &'a DeviceIdentity,
+    ) -> BoxFuture<'a, Result<Box<dyn DeviceConnection>, String>>;
 }
 
 /// Desktop runtime seam isolating Tauri events, tray updates, persistence, autostart, and shortcuts.
@@ -87,17 +107,6 @@ enum PollOutcome {
 }
 
 impl ActiveLink {
-    fn ptr_eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Single(a), Self::Single(b)) => Arc::ptr_eq(a, b),
-            (
-                Self::Hybrid { usb: u1, ble: b1 },
-                Self::Hybrid { usb: u2, ble: b2 },
-            ) => Arc::ptr_eq(u1, u2) && Arc::ptr_eq(b1, b2),
-            _ => false,
-        }
-    }
-
     fn kind(&self) -> TransportKind {
         match self {
             Self::Single(c) => c.kind(),
@@ -174,11 +183,12 @@ impl ActiveLink {
         match self {
             Self::Single(c) => c.execute(command).await,
             Self::Hybrid { usb, ble } => {
-                if command.is_peq_command() {
-                    usb.execute(command).await
-                } else {
-                    ble.execute(command).await
-                }
+                dacpilot_transport::execute_hybrid(
+                    command,
+                    async { usb.execute(command).await },
+                    async { ble.execute(command).await },
+                )
+                .await
             }
         }
     }
@@ -205,6 +215,85 @@ impl ActiveLink {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct PeqTarget {
+    generation: u64,
+    preset: Option<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadStamp {
+    generation: u64,
+    revision: u64,
+    battery_revision: u64,
+}
+
+#[derive(Clone, Copy)]
+enum LinkLoss {
+    Read(ReadStamp),
+    BleNotification(u64),
+    UsbDetached(u64),
+}
+
+impl LinkLoss {
+    fn applies_to(self, device: &SessionDevice) -> bool {
+        match self {
+            Self::Read(stamp) => device.can_accept_read(stamp),
+            Self::BleNotification(generation) | Self::UsbDetached(generation) => {
+                device.state.session_generation == generation
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionDevice {
+    link: Option<ActiveLink>,
+    state: DeviceState,
+    revision: u64,
+    committed_revision: u64,
+    battery_revision: u64,
+}
+
+impl SessionDevice {
+    fn replace(&mut self, link: Option<ActiveLink>, mut state: DeviceState) -> Option<ActiveLink> {
+        state.session_generation = self.state.session_generation + 1;
+        state.sync_derived();
+        self.state = state;
+        std::mem::replace(&mut self.link, link)
+    }
+
+    fn begin_read(&mut self) -> ReadStamp {
+        self.revision += 1;
+        ReadStamp {
+            generation: self.state.session_generation,
+            revision: self.revision,
+            battery_revision: self.battery_revision,
+        }
+    }
+
+    fn can_accept_read(&self, stamp: ReadStamp) -> bool {
+        stamp.generation == self.state.session_generation && stamp.revision >= self.committed_revision
+    }
+
+    fn accept_read(&mut self, stamp: ReadStamp, mut next: DeviceState) -> bool {
+        if !self.can_accept_read(stamp) {
+            return false;
+        }
+        self.committed_revision = stamp.revision;
+        next.session_generation = stamp.generation;
+        if stamp.battery_revision != self.battery_revision || next.battery_percent.is_none() {
+            next.battery_percent = self.state.battery_percent;
+        }
+        next.sync_derived();
+        if self.state == next {
+            return false;
+        }
+        self.state = next;
+        true
+    }
+}
+
 /// Tauri-free desktop Session orchestrator.
 ///
 /// Owns serialized connection transitions, BT ↔ USB auto-switch, concurrent `USB + BLE`
@@ -213,9 +302,9 @@ impl ActiveLink {
 pub struct SessionManager {
     host: Arc<dyn DesktopHost>,
     connector: Arc<dyn DeviceConnector>,
-    connection: Mutex<Option<ActiveLink>>,
+    device: Mutex<SessionDevice>,
     connect_lock: Mutex<()>,
-    device_state: Mutex<DeviceState>,
+    command_lock: Mutex<()>,
     now_playing: Mutex<Option<NowPlayingInfo>>,
     settings: Mutex<AppSettings>,
     watcher: DeviceWatcher,
@@ -224,7 +313,6 @@ pub struct SessionManager {
     close_to_tray: AtomicBool,
     auto_switch: AtomicBool,
     manual_disconnect: AtomicBool,
-    battery_push_gen: AtomicU64,
     last_profile_idx: Mutex<usize>,
     usb_settle_delay: Duration,
 }
@@ -247,9 +335,12 @@ impl SessionManager {
         Arc::new(Self {
             host,
             connector,
-            connection: Mutex::new(None),
+            device: Mutex::new(SessionDevice {
+                state: initial_state,
+                ..Default::default()
+            }),
             connect_lock: Mutex::new(()),
-            device_state: Mutex::new(initial_state),
+            command_lock: Mutex::new(()),
             now_playing: Mutex::new(None),
             settings: Mutex::new(initial_settings),
             watcher,
@@ -258,7 +349,6 @@ impl SessionManager {
             close_to_tray,
             auto_switch,
             manual_disconnect: AtomicBool::new(false),
-            battery_push_gen: AtomicU64::new(0),
             last_profile_idx: Mutex::new(0),
             usb_settle_delay,
         })
@@ -276,9 +366,7 @@ impl SessionManager {
     }
 
     pub async fn get_state(&self) -> DeviceState {
-        let mut st = self.device_state.lock().await.clone();
-        st.sync_derived();
-        st
+        self.device.lock().await.state.clone()
     }
 
     pub async fn get_settings(&self) -> AppSettings {
@@ -290,14 +378,10 @@ impl SessionManager {
     }
 
     pub async fn publish_state(&self) -> DeviceState {
-        let snapshot = {
-            let mut ds = self.device_state.lock().await;
-            ds.sync_derived();
-            ds.clone()
-        };
         let settings = self.settings.lock().await.clone();
-        self.host.emit_device_state(&snapshot, &settings);
-        snapshot
+        let device = self.device.lock().await;
+        self.host.emit_device_state(&device.state, &settings);
+        device.state.clone()
     }
 
     pub async fn update_settings(&self, mut next: AppSettings) -> Result<AppSettings, String> {
@@ -342,116 +426,73 @@ impl SessionManager {
 
     /// Process a single hardware discovery event from `DeviceWatcher`.
     pub async fn handle_watch_event(self: &Arc<Self>, ev: WatchEvent) {
-        if !self.auto_switch.load(Ordering::Relaxed)
-            || self.manual_disconnect.load(Ordering::Relaxed)
-        {
-            if ev == WatchEvent::UsbDetached {
-                let usb_link = {
-                    let guard = self.connection.lock().await;
-                    guard.as_ref().filter(|l| l.is_usb()).cloned()
-                };
-                if let Some(link) = usb_link {
-                    self.handle_usb_detached(&link).await;
-                }
-            }
-            return;
-        }
-
         match ev {
-            WatchEvent::UsbAttached => {
-                let already_usb = self
-                    .connection
-                    .lock()
-                    .await
-                    .as_ref()
-                    .map(ActiveLink::is_usb)
-                    .unwrap_or(false);
-                if !already_usb {
-                    if !self.usb_settle_delay.is_zero() {
-                        tokio::time::sleep(self.usb_settle_delay).await;
-                    }
-                    let _ = self.connect_mode(ConnectMode::Usb).await;
+            WatchEvent::UsbDetached => {
+                let device = self.device.lock().await;
+                if let Some(link) = device.link.as_ref().filter(|link| link.is_usb()).cloned() {
+                    let generation = device.state.session_generation;
+                    drop(device);
+                    self.handle_usb_detached(&link, generation).await;
                 }
             }
-            WatchEvent::UsbDetached => {
-                let usb_link = {
-                    let guard = self.connection.lock().await;
-                    guard.as_ref().filter(|l| l.is_usb()).cloned()
+            _ if !self.discovery_enabled() => {}
+            WatchEvent::UsbAttached => {
+                let generation = {
+                    let device = self.device.lock().await;
+                    if device.link.as_ref().is_some_and(ActiveLink::is_usb) {
+                        return;
+                    }
+                    device.state.session_generation
                 };
-                if let Some(link) = usb_link {
-                    self.handle_usb_detached(&link).await;
+                if !self.usb_settle_delay.is_zero() {
+                    tokio::time::sleep(self.usb_settle_delay).await;
                 }
+                let _ = self.connect_discovered(ConnectMode::Usb, generation).await;
             }
             WatchEvent::BleAvailable => {
-                let action = {
-                    let guard = self.connection.lock().await;
-                    match guard.as_ref() {
-                        None => Some(false),
-                        Some(ActiveLink::Single(c))
-                            if c.kind() == TransportKind::UsbHid
-                                && c.capabilities().benefits_from_ble_companion() =>
-                        {
-                            Some(true)
-                        }
-                        _ => None,
+                let device = self.device.lock().await;
+                let generation = device.state.session_generation;
+                match &device.link {
+                    None => {
+                        drop(device);
+                        let _ = self.connect_discovered(ConnectMode::Ble, generation).await;
                     }
-                };
-                match action {
-                    Some(false) => {
-                        let _ = self.connect_mode(ConnectMode::Ble).await;
+                    Some(ActiveLink::Single(usb)) if usb.usb_companion_identity().is_some() => {
+                        drop(device);
+                        let _ = self.upgrade_usb_with_ble_companion(generation).await;
                     }
-                    Some(true) => {
-                        let _ = self.upgrade_usb_with_ble_companion().await;
-                    }
-                    None => {}
+                    _ => {}
                 }
             }
         }
     }
 
+    fn discovery_enabled(&self) -> bool {
+        self.auto_switch.load(Ordering::Relaxed) && !self.manual_disconnect.load(Ordering::Relaxed)
+    }
+
     /// Run one lightweight live-telemetry poll, preserving any newer asynchronous BLE
     /// battery push that arrived while the poll was in flight.
     pub async fn poll_once(&self, include_settings: bool) {
-        let gen_before = self.battery_push_gen.load(Ordering::Acquire);
-
-        let Some(link) = self.connection.lock().await.clone() else {
-            return;
+        let (link, draft, stamp) = {
+            let mut device = self.device.lock().await;
+            let Some(link) = device.link.clone() else {
+                return;
+            };
+            (link, device.state.clone(), device.begin_read())
         };
-        let draft = self.device_state.lock().await.clone();
         match link.poll_live(&draft, include_settings).await {
             PollOutcome::Ok(updated) => {
-                let mut updated = *updated;
-                let still_current = {
-                    let guard = self.connection.lock().await;
-                    guard.as_ref().is_some_and(|cur| cur.ptr_eq(&link))
-                };
-                if !still_current {
-                    return;
-                }
-                let changed = {
-                    let mut current = self.device_state.lock().await;
-                    let battery_pushed_mid_poll =
-                        self.battery_push_gen.load(Ordering::Acquire) != gen_before;
-                    if battery_pushed_mid_poll || updated.battery_percent.is_none() {
-                        updated.battery_percent = current.battery_percent;
-                    }
-                    updated.sync_derived();
-                    if *current != updated {
-                        *current = updated;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if changed {
-                    let _ = self.publish_state().await;
+                if self.device.lock().await.accept_read(stamp, *updated) {
+                    self.publish_state().await;
                 }
             }
             PollOutcome::BleCompanionLost => {
-                self.handle_ble_companion_lost(&link, false).await;
+                self.handle_ble_companion_lost(LinkLoss::Read(stamp))
+                    .await;
             }
             PollOutcome::Disconnected => {
-                self.handle_disconnect_for(Some(&link), false).await;
+                self.handle_disconnect_for(LinkLoss::Read(stamp)).await;
             }
         }
     }
@@ -540,7 +581,7 @@ impl SessionManager {
             }
             Some(ActiveLink::Single(c)) => {
                 let is_ble = c.kind() == TransportKind::Ble;
-                let wants_ble = !is_ble && c.capabilities().benefits_from_ble_companion();
+                let wants_ble = c.usb_companion_identity().is_some();
                 self.watcher.set_ble_connected(is_ble);
                 self.watcher.set_usb_connected(!is_ble);
                 self.watcher.set_wants_ble_companion(wants_ble);
@@ -553,7 +594,7 @@ impl SessionManager {
         }
     }
 
-    async fn spawn_ble_listener_for(self: &Arc<Self>, link: &ActiveLink) {
+    async fn spawn_ble_listener_for(self: &Arc<Self>, link: &ActiveLink, generation: u64) {
         self.abort_ble_listener().await;
         let Some(ble_conn) = link.ble_connection() else {
             return;
@@ -566,7 +607,6 @@ impl SessionManager {
         };
 
         let session_bg = Arc::clone(self);
-        let link_for_listener = link.clone();
         let is_hybrid = link.is_hybrid();
         let handle = tokio::spawn(async move {
             loop {
@@ -574,7 +614,7 @@ impl SessionManager {
                     recv = bat_rx.recv() => {
                         match recv {
                             Ok(pct) => {
-                                session_bg.apply_battery_push(pct).await;
+                                session_bg.battery_push_for(Some(generation), pct).await;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -584,11 +624,11 @@ impl SessionManager {
                         if changed.is_err() || *disc_rx.borrow() {
                             if is_hybrid {
                                 session_bg
-                                    .handle_ble_companion_lost(&link_for_listener, true)
+                                    .handle_ble_companion_lost(LinkLoss::BleNotification(generation))
                                     .await;
                             } else {
                                 session_bg
-                                    .handle_disconnect_for(Some(&link_for_listener), true)
+                                    .handle_disconnect_for(LinkLoss::BleNotification(generation))
                                     .await;
                             }
                             break;
@@ -605,61 +645,53 @@ impl SessionManager {
         conn: Box<dyn DeviceConnection>,
     ) -> Result<DeviceState, String> {
         let conn: Arc<dyn DeviceConnection> = Arc::from(conn);
-        let mut snapshot = conn.read_full_state().await?;
-        snapshot.sync_derived();
-
-        // If switching BT -> USB on a dual-transport DAC (e.g. BTR17) and the existing BLE
-        // link is still alive, immediately promote to Hybrid (`USB + BLE`) without dropping BLE.
-        let (new_link, final_snapshot, reused_ble) = if conn.kind() == TransportKind::UsbHid
-            && conn.capabilities().benefits_from_ble_companion()
-        {
-            let existing_ble = {
-                let guard = self.connection.lock().await;
-                match guard.as_ref() {
-                    Some(ActiveLink::Single(prev)) if prev.kind() == TransportKind::Ble => {
-                        let ble_alive = prev
-                            .subscribe_ble_disconnect()
-                            .map(|rx| !*rx.borrow())
-                            .unwrap_or(true);
-                        ble_alive.then(|| Arc::clone(prev))
-                    }
-                    _ => None,
+        let snapshot = conn.read_full_state().await?;
+        // A live BLE connection can be reused only for the same physical unit.
+        if let Some(identity) = conn.usb_companion_identity() {
+            let device = self.device.lock().await;
+            if let Some(ActiveLink::Single(ble)) = &device.link {
+                let alive = ble.kind() == TransportKind::Ble
+                    && identity.matches(ble.identity())
+                    && ble
+                        .subscribe_ble_disconnect()
+                        .is_none_or(|rx| !*rx.borrow());
+                if alive {
+                    let hybrid = ActiveLink::Hybrid {
+                        usb: conn,
+                        ble: Arc::clone(ble),
+                    };
+                    drop(device);
+                    return self.install_link(hybrid, snapshot, true, true).await;
                 }
-            };
-            if let Some(ble) = existing_ble {
-                let ble_snapshot = self.device_state.lock().await.clone();
-                let merged = DeviceState::merge_hybrid_usb_ble(&snapshot, &ble_snapshot);
-                (
-                    ActiveLink::Hybrid {
-                        usb: Arc::clone(&conn),
-                        ble,
-                    },
-                    merged,
-                    true,
-                )
-            } else {
-                (ActiveLink::Single(Arc::clone(&conn)), snapshot, false)
             }
-        } else {
-            (ActiveLink::Single(Arc::clone(&conn)), snapshot, false)
-        };
-
-        self.install_link(new_link, final_snapshot, reused_ble, true)
+        }
+        self.install_link(ActiveLink::Single(conn), snapshot, false, true)
             .await
     }
 
     async fn install_link(
         self: &Arc<Self>,
         link: ActiveLink,
-        mut snapshot: DeviceState,
+        snapshot: DeviceState,
         skip_prev_disconnect: bool,
         apply_auto_profile: bool,
     ) -> Result<DeviceState, String> {
-        snapshot.sync_derived();
-
-        let prev = {
-            let mut guard = self.connection.lock().await;
-            guard.replace(link.clone())
+        let (prev, generation) = {
+            let mut device = self.device.lock().await;
+            // Combine the newly read transport with the latest published state of the
+            // surviving transport, including commands completed during discovery.
+            let snapshot = match (&link, &device.link) {
+                (ActiveLink::Hybrid { .. }, Some(ActiveLink::Single(previous))) => {
+                    if previous.kind() == TransportKind::Ble {
+                        DeviceState::merge_hybrid_usb_ble(&snapshot, &device.state)
+                    } else {
+                        DeviceState::merge_hybrid_usb_ble(&device.state, &snapshot)
+                    }
+                }
+                _ => snapshot,
+            };
+            let prev = device.replace(Some(link.clone()), snapshot);
+            (prev, device.state.session_generation)
         };
         if !skip_prev_disconnect {
             if let Some(old_link) = prev {
@@ -671,12 +703,7 @@ impl SessionManager {
         self.manual_disconnect.store(false, Ordering::Relaxed);
         self.sync_watcher_flags(Some(&link));
 
-        {
-            let mut ds = self.device_state.lock().await;
-            *ds = snapshot;
-        }
-
-        self.spawn_ble_listener_for(&link).await;
+        self.spawn_ble_listener_for(&link, generation).await;
         self.poll_notify.notify_one();
         let published = self.publish_state().await;
 
@@ -708,25 +735,31 @@ impl SessionManager {
     }
 
     /// Link a concurrent BLE GATT control channel onto an already-active USB HID session.
-    pub async fn upgrade_usb_with_ble_companion(
+    async fn upgrade_usb_with_ble_companion(
         self: &Arc<Self>,
+        generation: u64,
     ) -> Result<DeviceState, String> {
         let _connect_guard = self.connect_lock.lock().await;
-        let usb = {
-            let guard = self.connection.lock().await;
-            match guard.as_ref() {
-                Some(ActiveLink::Single(c))
-                    if c.kind() == TransportKind::UsbHid
-                        && c.capabilities().benefits_from_ble_companion() =>
-                {
-                    Arc::clone(c)
-                }
-                _ => return Ok(self.get_state().await),
+        let (usb, identity) = {
+            let device = self.device.lock().await;
+            if !self.discovery_enabled() || device.state.session_generation != generation {
+                return Ok(device.state.clone());
             }
+            let Some(ActiveLink::Single(usb)) = &device.link else {
+                return Ok(device.state.clone());
+            };
+            let Some(identity) = usb.usb_companion_identity() else {
+                return Ok(device.state.clone());
+            };
+            (Arc::clone(usb), identity.clone())
         };
 
         let ble: Arc<dyn DeviceConnection> =
-            Arc::from(self.connector.connect(ConnectMode::Ble).await?);
+            Arc::from(self.connector.connect_companion(&identity).await?);
+        if !identity.matches(ble.identity()) {
+            let _ = ble.disconnect().await;
+            return Ok(self.get_state().await);
+        }
         let ble_snapshot = match ble.read_full_state().await {
             Ok(st) => st,
             Err(e) => {
@@ -737,31 +770,28 @@ impl SessionManager {
             }
         };
 
-        // Confirm USB link did not change while BLE was connecting.
-        let still_same_usb = {
-            let guard = self.connection.lock().await;
-            matches!(guard.as_ref(), Some(ActiveLink::Single(cur)) if Arc::ptr_eq(cur, &usb))
-        };
-        if !still_same_usb {
-            tokio::spawn(async move {
-                let _ = ble.disconnect().await;
-            });
-            return Ok(self.get_state().await);
-        }
-
-        let usb_snapshot = self.device_state.lock().await.clone();
-        let merged = DeviceState::merge_hybrid_usb_ble(&usb_snapshot, &ble_snapshot);
         let hybrid = ActiveLink::Hybrid { usb, ble };
         // Keep USB open (`skip_prev_disconnect = true`) and skip re-applying USB auto-profile.
-        self.install_link(hybrid, merged, true, false).await
+        self.install_link(hybrid, ble_snapshot, true, false).await
     }
 
     /// Apply an asynchronous BLE Battery Service (`0x2A19`) push safely without racing polls.
+    #[cfg(test)]
     pub async fn apply_battery_push(&self, pct: u8) {
+        self.battery_push_for(None, pct).await;
+    }
+
+    async fn battery_push_for(&self, source: Option<u64>, pct: u8) {
         let clamped = pct.min(100);
-        self.battery_push_gen.fetch_add(1, Ordering::Release);
         let changed = {
-            let mut ds = self.device_state.lock().await;
+            let mut device = self.device.lock().await;
+            if device.link.is_none()
+                || source.is_some_and(|generation| generation != device.state.session_generation)
+            {
+                return;
+            }
+            device.battery_revision += 1;
+            let ds = &mut device.state;
             if ds.battery_percent != Some(clamped) {
                 ds.battery_percent = Some(clamped);
                 ds.sync_derived();
@@ -776,113 +806,96 @@ impl SessionManager {
     }
 
     /// Gracefully downgrade `Hybrid (USB + BLE)` -> `Single(USB)` when only BLE drops.
-    async fn handle_ble_companion_lost(&self, expected: &ActiveLink, from_ble_listener: bool) {
-        let (usb, old_ble) = {
-            let mut guard = self.connection.lock().await;
-            if !guard.as_ref().is_some_and(|cur| cur.ptr_eq(expected)) {
-                return;
-            }
-            match guard.take() {
-                Some(ActiveLink::Hybrid { usb, ble }) => {
-                    *guard = Some(ActiveLink::Single(Arc::clone(&usb)));
-                    (usb, ble)
-                }
-                other => {
-                    *guard = other;
+    async fn handle_ble_companion_lost(&self, loss: LinkLoss) {
+        let (usb, stamp) = {
+            let _transition = self.connect_lock.lock().await;
+            let (usb, old_ble, usb_link, stamp) = {
+                let mut device = self.device.lock().await;
+                if !loss.applies_to(&device) {
                     return;
                 }
+                let Some(ActiveLink::Hybrid { usb, ble }) = device.link.clone() else {
+                    return;
+                };
+                let usb_link = ActiveLink::Single(Arc::clone(&usb));
+                let current = &device.state;
+                let snapshot = DeviceState {
+                    connected: true,
+                    transport: Some(TransportKind::UsbHid),
+                    driver_id: current.driver_id.clone(),
+                    model: current.model.clone(),
+                    capabilities: Some(usb.capabilities()),
+                    usb_audio_format: current.usb_audio_format.clone(),
+                    eq_enabled: current.eq_enabled,
+                    eq_preset: current.eq_preset,
+                    master_gain_db: current.master_gain_db,
+                    peq_bands: current.peq_bands.clone(),
+                    ..Default::default()
+                };
+                device.replace(Some(usb_link.clone()), snapshot);
+                (usb, ble, usb_link, device.begin_read())
+            };
+            if !matches!(loss, LinkLoss::BleNotification(_)) {
+                self.abort_ble_listener().await;
             }
+            tokio::spawn(async move {
+                let _ = old_ble.disconnect().await;
+            });
+            self.sync_watcher_flags(Some(&usb_link));
+            self.publish_state().await;
+            (usb, stamp)
         };
-
-        if !from_ble_listener {
-            self.abort_ble_listener().await;
-        }
-
-        tokio::spawn(async move {
-            let _ = old_ble.disconnect().await;
-        });
-
-        let usb_only_link = ActiveLink::Single(Arc::clone(&usb));
-        self.sync_watcher_flags(Some(&usb_only_link));
-
-        // Refresh USB-only snapshot (or downgrade capabilities immediately if read fails).
-        let downgraded = match usb.read_full_state().await {
-            Ok(mut st) => {
-                st.sync_derived();
-                st
+        if let Ok(snapshot) = usb.read_full_state().await {
+            if self.device.lock().await.accept_read(stamp, snapshot) {
+                self.publish_state().await;
             }
-            Err(_) => {
-                let mut ds = self.device_state.lock().await.clone();
-                ds.ble_control_linked = false;
-                ds.capabilities = Some(usb.capabilities());
-                ds.sync_derived();
-                ds
-            }
-        };
-        {
-            let mut ds = self.device_state.lock().await;
-            *ds = downgraded;
         }
-        let _ = self.publish_state().await;
     }
 
     /// Handle USB detachment: for `Hybrid (USB + BLE)` promote the surviving BLE link if alive;
     /// otherwise mark disconnected/stale and trigger immediate discovery.
-    async fn handle_usb_detached(self: &Arc<Self>, expected: &ActiveLink) {
+    async fn handle_usb_detached(self: &Arc<Self>, expected: &ActiveLink, generation: u64) {
         if let ActiveLink::Hybrid { usb, ble } = expected {
-            let _connect_guard = self.connect_lock.lock().await;
-            let still_current = {
-                let guard = self.connection.lock().await;
-                guard.as_ref().is_some_and(|cur| cur.ptr_eq(expected))
-            };
-            if !still_current {
-                return;
-            }
-
-            let usb_to_drop = Arc::clone(usb);
-            tokio::spawn(async move {
-                let _ = usb_to_drop.disconnect().await;
-            });
-
-            if self.auto_switch.load(Ordering::Relaxed)
-                && !self.manual_disconnect.load(Ordering::Relaxed)
-            {
-                if let Ok(ble_snapshot) = ble.read_full_state().await {
-                    let ble_only = ActiveLink::Single(Arc::clone(ble));
-                    let _ = self
-                        .install_link(ble_only, ble_snapshot, true, true)
-                        .await;
-                    return;
+            if self.discovery_enabled() {
+                if let Ok(snapshot) = ble.read_full_state().await {
+                    let _transition = self.connect_lock.lock().await;
+                    if self.device.lock().await.state.session_generation != generation {
+                        return;
+                    }
+                    if self.discovery_enabled() {
+                        let usb = Arc::clone(usb);
+                        tokio::spawn(async move {
+                            let _ = usb.disconnect().await;
+                        });
+                        let ble_only = ActiveLink::Single(Arc::clone(ble));
+                        let _ = self.install_link(ble_only, snapshot, true, true).await;
+                        return;
+                    }
                 }
             }
         }
-
-        self.handle_disconnect_for(Some(expected), false).await;
+        self.handle_disconnect_for(LinkLoss::UsbDetached(generation)).await;
     }
 
-    async fn handle_disconnect_for(&self, expected: Option<&ActiveLink>, from_ble_listener: bool) {
+    async fn handle_disconnect_for(&self, loss: LinkLoss) -> bool {
+        let _transition = self.connect_lock.lock().await;
         let prev = {
-            let mut guard = self.connection.lock().await;
-            if let Some(exp) = expected {
-                if !guard.as_ref().is_some_and(|cur| cur.ptr_eq(exp)) {
-                    // Connection already replaced (e.g., BLE -> USB switch) or already cleared.
-                    return;
-                }
+            let mut device = self.device.lock().await;
+            if !loss.applies_to(&device) {
+                return false;
             }
-            guard.take()
+            let mut snapshot = device.state.clone();
+            snapshot.mark_stale();
+            device.replace(None, snapshot)
         };
 
-        if !from_ble_listener {
+        if !matches!(loss, LinkLoss::BleNotification(_)) {
             // Never abort ourselves when invoked from the ble_listener task itself.
             self.abort_ble_listener().await;
         }
 
         self.sync_watcher_flags(None);
 
-        {
-            let mut ds = self.device_state.lock().await;
-            ds.mark_stale();
-        }
         let _ = self.publish_state().await;
 
         if self.auto_switch.load(Ordering::Relaxed)
@@ -894,6 +907,23 @@ impl SessionManager {
         if let Some(old_link) = prev {
             old_link.spawn_disconnect_all();
         }
+        true
+    }
+
+    async fn connect_discovered(
+        self: &Arc<Self>,
+        mode: ConnectMode,
+        generation: u64,
+    ) -> Result<(), String> {
+        let _transition = self.connect_lock.lock().await;
+        if !self.discovery_enabled()
+            || self.device.lock().await.state.session_generation != generation
+        {
+            return Ok(());
+        }
+        let conn = self.connector.connect(mode).await?;
+        self.attach_connection(conn).await?;
+        Ok(())
     }
 
     /// Connect (serialized via `connect_lock` so watcher + manual connect cannot race).
@@ -905,17 +935,25 @@ impl SessionManager {
     }
 
     pub async fn disconnect_manual(&self) -> Result<DeviceState, String> {
+        self.disconnect_manual_for(None).await
+    }
+
+    async fn disconnect_manual_for(&self, generation: Option<u64>) -> Result<DeviceState, String> {
         let _connect_guard = self.connect_lock.lock().await;
+        {
+            let device = self.device.lock().await;
+            if generation.is_some_and(|g| g != device.state.session_generation) {
+                return Ok(device.state.clone());
+            }
+        }
         self.manual_disconnect.store(true, Ordering::Relaxed);
         self.abort_ble_listener().await;
-        let prev = self.connection.lock().await.take();
+        let prev = self
+            .device
+            .lock()
+            .await
+            .replace(None, DeviceState::default());
         self.sync_watcher_flags(None);
-
-        {
-            let mut ds = self.device_state.lock().await;
-            *ds = DeviceState::default();
-            ds.sync_derived();
-        }
         if let Some(old_link) = prev {
             old_link.spawn_disconnect_all();
         }
@@ -923,62 +961,95 @@ impl SessionManager {
     }
 
     pub async fn refresh_full(&self) -> Result<DeviceState, String> {
-        let Some(link) = self.connection.lock().await.clone() else {
-            return Ok(self.get_state().await);
+        let (link, stamp) = {
+            let mut device = self.device.lock().await;
+            let Some(link) = device.link.clone() else {
+                return Ok(device.state.clone());
+            };
+            (link, device.begin_read())
         };
-        let res = link.read_full_state().await;
-
-        match res {
-            Ok(mut snapshot) => {
-                let still_current = {
-                    let guard = self.connection.lock().await;
-                    guard.as_ref().is_some_and(|cur| cur.ptr_eq(&link))
-                };
-                if !still_current {
-                    return Ok(self.get_state().await);
+        match link.read_full_state().await {
+            Ok(snapshot) => {
+                if self.device.lock().await.accept_read(stamp, snapshot) {
+                    Ok(self.publish_state().await)
+                } else {
+                    Ok(self.get_state().await)
                 }
-                snapshot.sync_derived();
-                *self.device_state.lock().await = snapshot;
-                Ok(self.publish_state().await)
             }
             Err(e) => {
                 if link.is_hybrid() {
                     // If BLE side-channel failed during refresh while USB is still alive, downgrade.
                     if let ActiveLink::Hybrid { usb, .. } = &link {
                         if usb.read_full_state().await.is_ok() {
-                            self.handle_ble_companion_lost(&link, false).await;
+                            self.handle_ble_companion_lost(LinkLoss::Read(stamp))
+                                .await;
                             return Ok(self.get_state().await);
                         }
                     }
                 }
-                self.handle_disconnect_for(Some(&link), false).await;
-                Err(e)
+                if self.handle_disconnect_for(LinkLoss::Read(stamp)).await {
+                    Err(e)
+                } else {
+                    Ok(self.get_state().await)
+                }
             }
         }
     }
 
     pub async fn execute_command(&self, command: DeviceCommand) -> Result<DeviceState, String> {
-        let link = self
-            .connection
-            .lock()
-            .await
-            .clone()
-            .ok_or("Not connected")?;
-        let outcome = link.execute(&command).await?;
-        let still_current = {
-            let guard = self.connection.lock().await;
-            guard.as_ref().is_some_and(|cur| cur.ptr_eq(&link))
-        };
-        if still_current {
-            let mut ds = self.device_state.lock().await;
-            outcome.apply_to(&mut ds);
+        self.execute_checked(command, None).await
+    }
+
+    pub async fn execute_checked(
+        &self,
+        command: DeviceCommand,
+        target: Option<PeqTarget>,
+    ) -> Result<DeviceState, String> {
+        let _commands = self.command_lock.lock().await;
+        let (link, generation) = self.command_target(target).await?;
+        self.execute_on(&link, generation, &command).await
+    }
+
+    async fn command_target(&self, target: Option<PeqTarget>) -> Result<(ActiveLink, u64), String> {
+        let device = self.device.lock().await;
+        if target.is_some_and(|target| {
+            target.generation != device.state.session_generation
+                || target.preset != device.state.eq_preset
+        }) {
+            return Err("The active PEQ device or preset changed".into());
+        }
+        Ok((
+            device.link.clone().ok_or("Not connected")?,
+            device.state.session_generation,
+        ))
+    }
+
+    async fn execute_on(
+        &self,
+        link: &ActiveLink,
+        generation: u64,
+        command: &DeviceCommand,
+    ) -> Result<DeviceState, String> {
+        if self.device.lock().await.state.session_generation != generation {
+            return Err("The active device changed".into());
+        }
+        let outcome = link.execute(command).await?;
+        {
+            let mut device = self.device.lock().await;
+            if device.state.session_generation != generation {
+                return Err("The active device changed during the command".into());
+            }
+            outcome.apply_to(&mut device.state);
+            device.revision += 1;
+            device.committed_revision = device.revision;
         }
         Ok(self.publish_state().await)
     }
 
     pub async fn step_volume(&self, delta: i16) -> Result<DeviceState, String> {
         let (current, max_v) = {
-            let ds = self.device_state.lock().await;
+            let guard = self.device.lock().await;
+            let ds = &guard.state;
             let max_v = ds.volume_steps.map(|s| s.max_volume()).unwrap_or(60) as i16;
             (ds.volume.unwrap_or(0) as i16, max_v)
         };
@@ -989,7 +1060,8 @@ impl SessionManager {
 
     pub async fn toggle_gain(&self) -> Result<DeviceState, String> {
         let next = {
-            let ds = self.device_state.lock().await;
+            let guard = self.device.lock().await;
+            let ds = &guard.state;
             if ds.gain == Some(GainLevel::High) {
                 GainLevel::Low
             } else {
@@ -1002,7 +1074,8 @@ impl SessionManager {
 
     pub async fn select_eq_preset_from_tray(&self, preset_id: u8) -> Result<DeviceState, String> {
         let (has_eq_switch, eq_was_off) = {
-            let ds = self.device_state.lock().await;
+            let guard = self.device.lock().await;
+            let ds = &guard.state;
             (
                 ds.capabilities.as_ref().is_some_and(|c| c.has_eq_switch),
                 ds.eq_enabled == Some(false),
@@ -1022,30 +1095,36 @@ impl SessionManager {
         &self,
         profile: HeadphoneProfile,
     ) -> Result<DeviceState, String> {
-        let caps = {
-            let guard = self.connection.lock().await;
-            let conn = guard.as_ref().ok_or("Not connected")?;
-            conn.capabilities()
-        };
+        self.apply_profile_checked(profile, None).await
+    }
 
+    pub async fn apply_profile_checked(
+        &self,
+        profile: HeadphoneProfile,
+        target: Option<PeqTarget>,
+    ) -> Result<DeviceState, String> {
+        let _commands = self.command_lock.lock().await;
+        let (link, generation) = self.command_target(target).await?;
+        let caps = link.capabilities();
+        let peq = DeviceCommand::ApplyPeqBands {
+            master_gain_db: profile.master_gain_db,
+            bands: profile.bands,
+        }
+        .prepare(&caps)
+        .map_err(|error| error.to_string())?;
         if caps.has_gain {
             if let Some(gain) = profile.gain {
-                let _ = self.execute_command(DeviceCommand::SetGain { gain }).await;
+                self.execute_on(&link, generation, &DeviceCommand::SetGain { gain })
+                    .await?;
             }
         }
         if caps.has_dac_filter {
-            if let Some(filter_id) = profile.dac_filter {
-                let _ = self
-                    .execute_command(DeviceCommand::SetDacFilter { id: filter_id })
-                    .await;
+            if let Some(id) = profile.dac_filter {
+                self.execute_on(&link, generation, &DeviceCommand::SetDacFilter { id })
+                    .await?;
             }
         }
-
-        self.execute_command(DeviceCommand::ApplyPeqBands {
-            master_gain_db: profile.master_gain_db,
-            bands: profile.bands,
-        })
-        .await
+        self.execute_on(&link, generation, &peq).await
     }
 
     pub async fn cycle_next_profile(&self) -> Result<DeviceState, String> {
@@ -1070,15 +1149,10 @@ impl SessionManager {
         if confirm_token != "CONFIRM" {
             return Err("Confirmation required for destructive action".into());
         }
-        let conn = self
-            .connection
-            .lock()
-            .await
-            .clone()
-            .ok_or("Not connected")?;
+        let (conn, generation) = self.command_target(None).await?;
         conn.execute_danger(action).await?;
         if action.disconnects_device() {
-            return self.disconnect_manual().await;
+            return self.disconnect_manual_for(Some(generation)).await;
         }
         Ok(self.publish_state().await)
     }
@@ -1145,6 +1219,8 @@ mod tests {
     type PollHook = Arc<dyn Fn(&mut DeviceState) + Send + Sync>;
 
     struct FakeConnection {
+        identity: Option<DeviceIdentity>,
+        read_gate: Option<Arc<ReadGate>>,
         kind: TransportKind,
         caps: DeviceCapabilities,
         initial: DeviceState,
@@ -1156,7 +1232,17 @@ mod tests {
         poll_hook: Option<PollHook>,
     }
 
+    #[derive(Default)]
+    struct ReadGate {
+        armed: AtomicBool,
+        started: Notify,
+        resume: Notify,
+    }
+
     impl DeviceConnection for FakeConnection {
+        fn identity(&self) -> Option<&DeviceIdentity> {
+            self.identity.as_ref()
+        }
         fn kind(&self) -> TransportKind {
             self.kind
         }
@@ -1165,7 +1251,15 @@ mod tests {
         }
         fn read_full_state(&self) -> BoxFuture<'_, Result<DeviceState, String>> {
             let st = self.initial.clone();
-            Box::pin(async move { Ok(st) })
+            Box::pin(async move {
+                if let Some(gate) = &self.read_gate {
+                    if gate.armed.swap(false, Ordering::SeqCst) {
+                        gate.started.notify_one();
+                        gate.resume.notified().await;
+                    }
+                }
+                Ok(st)
+            })
         }
         fn read_live_telemetry<'a>(
             &'a self,
@@ -1243,6 +1337,13 @@ mod tests {
             let res = (self.factory)(mode);
             Box::pin(async move { res })
         }
+
+        fn connect_companion<'a>(
+            &'a self,
+            _: &'a DeviceIdentity,
+        ) -> BoxFuture<'a, Result<Box<dyn DeviceConnection>, String>> {
+            self.connect(ConnectMode::Ble)
+        }
     }
 
     fn test_watcher() -> DeviceWatcher {
@@ -1252,6 +1353,178 @@ mod tests {
             WatcherTiming::default(),
         );
         watcher
+    }
+
+    fn btr17_session(
+        usb_identity: Option<DeviceIdentity>,
+        ble_identity: Option<DeviceIdentity>,
+        usb_gate: Option<Arc<ReadGate>>,
+    ) -> (
+        Arc<SessionManager>,
+        Arc<FakeHost>,
+        Arc<StdMutex<Vec<DeviceCommand>>>,
+    ) {
+        let host = FakeHost::new(vec![]);
+        let ble_commands = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = Arc::clone(&ble_commands);
+        let connector = FakeConnector::new(move |mode| {
+            let (kind, caps, identity, gate, executed) = match mode {
+                ConnectMode::Usb => (
+                    TransportKind::UsbHid,
+                    DeviceCapabilities::btr17_usb(),
+                    usb_identity.clone(),
+                    usb_gate.clone(),
+                    Arc::new(StdMutex::new(Vec::new())),
+                ),
+                _ => (
+                    TransportKind::Ble,
+                    DeviceCapabilities::btr17_ble(),
+                    ble_identity.clone(),
+                    None,
+                    Arc::clone(&recorder),
+                ),
+            };
+            let (bat_tx, _) = broadcast::channel(4);
+            let (disc_tx, disc_rx) = watch::channel(false);
+            Ok(Box::new(FakeConnection {
+                identity,
+                read_gate: gate,
+                kind,
+                caps: caps.clone(),
+                initial: DeviceState {
+                    connected: true,
+                    model: "FiiO BTR17".into(),
+                    driver_id: Some("fiio-btr17".into()),
+                    transport: Some(kind),
+                    capabilities: Some(caps),
+                    eq_preset: Some(160),
+                    ..Default::default()
+                },
+                executed,
+                dangers: Arc::new(StdMutex::new(Vec::new())),
+                bat_tx,
+                _disc_tx: disc_tx,
+                disc_rx,
+                poll_hook: None,
+            }))
+        });
+        (
+            SessionManager::new(
+                AppSettings::default(),
+                host.clone(),
+                connector,
+                test_watcher(),
+                Duration::ZERO,
+            ),
+            host,
+            ble_commands,
+        )
+    }
+
+    #[tokio::test]
+    async fn unverified_companion_never_receives_profile_settings() {
+        let usb = DeviceIdentity::from_serial("fiio-btr17", "unit-1");
+        for (usb_id, ble_id) in [
+            (
+                usb.clone(),
+                DeviceIdentity::from_serial("fiio-btr17", "unit-2"),
+            ),
+            (
+                usb.clone(),
+                DeviceIdentity::from_serial("fiio-btr15", "unit-1"),
+            ),
+            (usb.clone(), None),
+            (None, usb.clone()),
+        ] {
+            let (session, _, ble_commands) = btr17_session(usb_id, ble_id, None);
+            session.connect_mode(ConnectMode::Ble).await.unwrap();
+            let attached = session.connect_mode(ConnectMode::Usb).await.unwrap();
+            assert!(!attached.ble_control_linked);
+            session.handle_watch_event(WatchEvent::BleAvailable).await;
+            let state = session
+                .apply_headphone_profile(HeadphoneProfile {
+                    id: "phones".into(),
+                    name: "Phones".into(),
+                    gain: Some(GainLevel::High),
+                    dac_filter: Some(3),
+                    bands: default_flat_bands(),
+                    master_gain_db: -2.0,
+                })
+                .await
+                .unwrap();
+            assert_eq!(state.transport, Some(TransportKind::UsbHid));
+            assert!(!state.ble_control_linked);
+            assert_eq!(state.master_gain_db, Some(-2.0));
+            assert!(ble_commands.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn late_usb_read_after_companion_loss_cannot_reconnect_a_closed_session() {
+        let identity = DeviceIdentity::from_serial("fiio-btr17", "unit-1");
+        let gate = Arc::new(ReadGate::default());
+        let (session, host, _) = btr17_session(identity.clone(), identity, Some(gate.clone()));
+        let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let state = session
+            .upgrade_usb_with_ble_companion(usb.session_generation)
+            .await
+            .unwrap();
+        assert!(state.ble_control_linked);
+        gate.armed.store(true, Ordering::SeqCst);
+        let reader = Arc::clone(&session);
+        let stamp = session.device.lock().await.begin_read();
+        let task = tokio::spawn(async move {
+            reader
+                .handle_ble_companion_lost(LinkLoss::Read(stamp))
+                .await
+        });
+        gate.started.notified().await;
+        let closed = session.disconnect_manual().await.unwrap();
+        gate.resume.notify_one();
+        task.await.unwrap();
+        assert!(!closed.connected);
+        assert_eq!(session.get_state().await, closed);
+        assert_eq!(host.emitted_states.lock().unwrap().last(), Some(&closed));
+    }
+
+    #[test]
+    fn concurrent_reads_preserve_the_newer_sample_even_when_it_is_unchanged() {
+        let mut device = SessionDevice::default();
+        device.replace(None, DeviceState::default());
+        let first = device.begin_read();
+        let second = device.begin_read();
+        let mut stale = device.state.clone();
+        stale.volume = Some(42);
+        assert!(!device.accept_read(second, device.state.clone()));
+        assert!(!device.accept_read(first, stale));
+        assert!(!LinkLoss::Read(first).applies_to(&device));
+        assert_eq!(device.state.volume, None);
+    }
+
+    #[tokio::test]
+    async fn late_refresh_preserves_command_and_old_preset_edits_are_rejected() {
+        let gate = Arc::new(ReadGate::default());
+        let (session, host, _) = btr17_session(None, None, Some(gate.clone()));
+        let initial = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        gate.armed.store(true, Ordering::SeqCst);
+        let reader = Arc::clone(&session);
+        let task = tokio::spawn(async move { reader.refresh_full().await.unwrap() });
+        gate.started.notified().await;
+        let state = session
+            .execute_command(DeviceCommand::SetEqPreset { id: 161 })
+            .await
+            .unwrap();
+        let target = PeqTarget {
+            generation: initial.session_generation,
+            preset: initial.eq_preset,
+        };
+        assert!(session
+            .execute_checked(DeviceCommand::SaveUsbPeq, Some(target))
+            .await
+            .is_err());
+        gate.resume.notify_one();
+        assert_eq!(task.await.unwrap(), state);
+        assert_eq!(host.emitted_states.lock().unwrap().last(), Some(&state));
     }
 
     #[tokio::test]
@@ -1381,6 +1654,8 @@ mod tests {
                 DeviceCapabilities::btr17_ble()
             };
             Ok(Box::new(FakeConnection {
+                identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
+                read_gate: None,
                 kind: if is_usb {
                     TransportKind::UsbHid
                 } else {
@@ -1476,6 +1751,8 @@ mod tests {
             let (disc_tx, disc_rx) = watch::channel(false);
             let caps = DeviceCapabilities::usb_dongle_full(10, true);
             Ok(Box::new(FakeConnection {
+                identity: None,
+                read_gate: None,
                 kind: TransportKind::UsbHid,
                 caps: caps.clone(),
                 initial: DeviceState {
@@ -1503,6 +1780,14 @@ mod tests {
             Duration::ZERO,
         );
         session.connect_mode(ConnectMode::Usb).await.unwrap();
+
+        let mut oversized = profile.clone();
+        let mut extra = oversized.bands[0].clone();
+        extra.index = 10;
+        extra.gain_db = 3.0;
+        oversized.bands.push(extra);
+        assert!(session.apply_headphone_profile(oversized).await.is_err());
+        assert!(executed.lock().unwrap().is_empty());
 
         let updated = session.apply_headphone_profile(profile).await.unwrap();
         assert_eq!(updated.gain, Some(GainLevel::High));
@@ -1704,6 +1989,8 @@ mod tests {
             if mode == ConnectMode::Usb {
                 let caps = DeviceCapabilities::btr17_usb();
                 Ok(Box::new(FakeConnection {
+                    identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
+                    read_gate: None,
                     kind: TransportKind::UsbHid,
                     caps: caps.clone(),
                     initial: DeviceState {
@@ -1789,6 +2076,8 @@ mod tests {
             if mode == ConnectMode::Usb {
                 let caps = DeviceCapabilities::btr17_usb();
                 Ok(Box::new(FakeConnection {
+                    identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
+                    read_gate: None,
                     kind: TransportKind::UsbHid,
                     caps: caps.clone(),
                     initial: DeviceState {
@@ -1812,6 +2101,8 @@ mod tests {
                 *disc_slot_c.lock().unwrap() = Some(disc_tx.clone());
                 let caps = DeviceCapabilities::btr17_ble();
                 Ok(Box::new(FakeConnection {
+                    identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
+                    read_gate: None,
                     kind: TransportKind::Ble,
                     caps: caps.clone(),
                     initial: DeviceState {
