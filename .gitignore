@@ -1,0 +1,44 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Node / pnpm / Vite
+node_modules/
+**/node_modules/
+.pnpm-store/
+dist/
+**/dist/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Tauri build outputs
+app/src-tauri/gen/schemas/
+app/src-tauri/WixTools/
+*.dmg
+*.app/
+*.AppImage
+*.deb
+*.rpm
+*.msi
+*.exe
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editors
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

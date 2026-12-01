@@ -1,0 +1,16 @@
+[package]
+name = "dacpilot-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+btleplug = "0.11"
+dacpilot-protocol = { path = "../dacpilot-protocol" }
+futures = "0.3"
+hidapi = "2"
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

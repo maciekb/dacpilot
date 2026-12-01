@@ -1,0 +1,235 @@
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use dacpilot_protocol::{
+    GainLevel, ScreenRotation, UacMode, VolumeSteps, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
+};
+use dacpilot_transport::{ActiveTransport, BleBtr17Transport, UsbBtr17Transport};
+
+#[derive(Parser)]
+#[command(name = "dacpilot", about = "Cross-platform FiiO BTR17 monitor & controller CLI")]
+struct Cli {
+    /// Transport selection (auto prefers USB HID when connected, otherwise BLE)
+    #[arg(long, default_value = "auto")]
+    transport: TransportArg,
+
+    /// Print raw JSON output
+    #[arg(long)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TransportArg {
+    Auto,
+    Ble,
+    Usb,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Read current status & telemetry from BTR17 (read-only)
+    Status,
+    /// Set volume (0..60 or 0..120 depending on volume steps)
+    Volume { value: u8 },
+    /// Set gain level (low | high)
+    Gain { level: String },
+    /// Set ESS DAC filter (0..7)
+    Filter { id: u8 },
+    /// Set screen brightness (1..5)
+    Brightness { level: u8 },
+    /// Enable/disable EQ (on | off)
+    Eq { state: String },
+    /// Select EQ preset ID (0..6, 160..169 USER1..10, 240 Bypass)
+    EqPreset { id: u8 },
+    /// Enable/disable charge protection (on | off)
+    ChargeProtection { state: String },
+    /// Enable/disable BT Multipoint (on | off)
+    Multipoint { state: String },
+    /// Set UAC mode (1 | 2)
+    Uac { mode: u8 },
+    /// Set screen rotation (0 | 90 | 180 | 270)
+    Rotation { degrees: u16 },
+    /// Set volume steps (60 | 120)
+    VolumeSteps { steps: u8 },
+}
+
+fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        other => Err(format!("expected on/off, got {other:?}")),
+    }
+}
+
+async fn open_transport(arg: TransportArg) -> Result<ActiveTransport, Box<dyn std::error::Error>> {
+    let t = match arg {
+        TransportArg::Auto => ActiveTransport::connect_auto(Duration::from_secs(6)).await?,
+        TransportArg::Ble => {
+            ActiveTransport::Ble(BleBtr17Transport::connect(Duration::from_secs(6)).await?)
+        }
+        TransportArg::Usb => ActiveTransport::Usb(UsbBtr17Transport::connect()?),
+    };
+    Ok(t)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let transport = open_transport(cli.transport).await?;
+
+    match cli.command {
+        Commands::Status => {
+            let st = transport.read_full_state().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("=== {} ({:?}) ===", st.model, st.transport.unwrap());
+                if let Some(fw) = &st.firmware_version {
+                    println!("  Firmware:          v{fw}");
+                }
+                if let Some(bat) = st.battery_percent {
+                    println!("  Battery:           {bat}%");
+                }
+                if let Some(codec) = st.active_codec {
+                    println!("  Active Codec:      {}", codec.label());
+                }
+                if let Some(vol) = st.volume {
+                    let max_v = st.volume_steps.map(|s| s.max_volume()).unwrap_or(60);
+                    println!("  Volume:            {vol} / {max_v}");
+                }
+                if let Some(lim) = st.volume_limit {
+                    println!("  Volume Limit:      {lim}");
+                }
+                if let Some(gain) = st.gain {
+                    println!("  Gain:              {gain:?}");
+                }
+                if let Some(f) = st.dac_filter {
+                    let name = BTR17_DAC_FILTERS
+                        .iter()
+                        .find(|x| x.id == f)
+                        .map(|x| x.name)
+                        .unwrap_or("Unknown");
+                    println!("  DAC Filter:        [{f}] {name}");
+                }
+                if let Some(eq) = st.eq_enabled {
+                    let preset = st
+                        .eq_preset
+                        .and_then(|id| BTR17_EQ_PRESETS.iter().find(|p| p.id == id))
+                        .map(|p| p.label)
+                        .unwrap_or("?");
+                    println!("  EQ:                {} (preset: {preset})", if eq { "ON" } else { "OFF" });
+                }
+                if let Some(b) = st.brightness {
+                    println!("  Brightness:        {b} / 5");
+                }
+                if let Some(t) = st.screen_timeout_sec {
+                    println!("  Screen Timeout:    {t}s");
+                }
+                if let Some(r) = st.screen_rotation {
+                    println!("  Screen Rotation:   {r:?}");
+                }
+                if let Some(cp) = st.charge_protection {
+                    println!("  Charge Protection: {}", if cp { "ON" } else { "OFF" });
+                }
+                if let Some(cm) = st.car_mode {
+                    println!("  Car Mode:          {}", if cm { "ON" } else { "OFF" });
+                }
+                if let Some(uac) = st.uac_mode {
+                    println!("  UAC Mode:          {uac:?}");
+                }
+                if let Some(mp) = st.bt_multipoint {
+                    println!("  BT Multipoint:     {}", if mp { "ON" } else { "OFF" });
+                }
+                if let Some(ipo) = st.idle_power_off_min {
+                    println!("  Idle Power-Off:    {ipo} min");
+                }
+                if let Some(mg) = st.master_gain_db {
+                    println!("  USB Master Gain:   {mg:+.1} dB");
+                }
+                if !st.peq_bands.is_empty() {
+                    println!("  USB PEQ Bands:     {}", st.peq_bands.len());
+                    for b in &st.peq_bands {
+                        println!(
+                            "    [{:2}] {:5} Hz | {:+5.1} dB | Q={:.2} | {:?}",
+                            b.index, b.freq_hz, b.gain_db, b.q, b.filter_type
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Volume { value } => {
+            transport.set_volume(value).await?;
+            println!("Volume set to {value}");
+        }
+        Commands::Gain { level } => {
+            let g = match level.to_ascii_lowercase().as_str() {
+                "low" | "0" => GainLevel::Low,
+                "high" | "1" => GainLevel::High,
+                _ => return Err("expected low or high".into()),
+            };
+            transport.set_gain(g).await?;
+            println!("Gain set to {g:?}");
+        }
+        Commands::Filter { id } => {
+            transport.set_dac_filter(id).await?;
+            println!("DAC filter set to {id}");
+        }
+        Commands::Brightness { level } => {
+            transport.set_brightness(level).await?;
+            println!("Brightness set to {level}");
+        }
+        Commands::Eq { state } => {
+            let on = parse_bool(&state)?;
+            transport.set_eq_enabled(on).await?;
+            println!("EQ set to {}", if on { "ON" } else { "OFF" });
+        }
+        Commands::EqPreset { id } => {
+            transport.set_eq_preset(id).await?;
+            println!("EQ preset set to {id}");
+        }
+        Commands::ChargeProtection { state } => {
+            let on = parse_bool(&state)?;
+            transport.set_charge_protection(on).await?;
+            println!("Charge protection set to {}", if on { "ON" } else { "OFF" });
+        }
+        Commands::Multipoint { state } => {
+            let on = parse_bool(&state)?;
+            transport.set_bt_multipoint(on).await?;
+            println!("BT Multipoint set to {}", if on { "ON" } else { "OFF" });
+        }
+        Commands::Uac { mode } => {
+            let m = match mode {
+                1 => UacMode::Uac1,
+                2 => UacMode::Uac2,
+                _ => return Err("expected 1 or 2".into()),
+            };
+            transport.set_uac_mode(m).await?;
+            println!("UAC mode set to {m:?}");
+        }
+        Commands::Rotation { degrees } => {
+            let r = match degrees {
+                0 => ScreenRotation::Deg0,
+                90 => ScreenRotation::Deg90,
+                180 => ScreenRotation::Deg180,
+                270 => ScreenRotation::Deg270,
+                _ => return Err("expected 0, 90, 180, or 270".into()),
+            };
+            transport.set_screen_rotation(r).await?;
+            println!("Screen rotation set to {r:?}");
+        }
+        Commands::VolumeSteps { steps } => {
+            let s = match steps {
+                60 => VolumeSteps::Steps60,
+                120 => VolumeSteps::Steps120,
+                _ => return Err("expected 60 or 120".into()),
+            };
+            transport.set_volume_steps(s).await?;
+            println!("Volume steps set to {s:?}");
+        }
+    }
+
+    Ok(())
+}

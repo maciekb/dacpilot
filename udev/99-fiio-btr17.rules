@@ -1,0 +1,2 @@
+# FiiO BTR17 USB HID (UAC PEQ interface) — allow non-root access on Linux
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2972", ATTRS{idProduct}=="0088", MODE="0666"
