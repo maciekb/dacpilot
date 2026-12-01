@@ -10,6 +10,7 @@ import {
   type AppSettings,
   type DeviceState,
   type HeadphoneProfile,
+  type ProtocolFamily,
   type StaticCatalog,
   type UsbAudioFormat,
 } from "./types";
@@ -43,6 +44,17 @@ function formatUsbStream(fmt: UsbAudioFormat | null): string {
   return fmt.bit_depth ? `${rate} / ${fmt.bit_depth}-bit` : rate;
 }
 
+function formatProtocolLabel(p: ProtocolFamily): string {
+  const map: Record<ProtocolFamily, string> = {
+    fiio_gaia_v3_4: "GAIA v3.4",
+    fiio_gaia_v3_1: "GAIA v3.1",
+    fiio_usb_hid: "USB HID",
+    fiio_gaia_legacy: "GAIA Legacy",
+    qudelix: "Qudelix",
+  };
+  return map[p];
+}
+
 export function App() {
   const [state, setState] = useState<DeviceState>(EMPTY_STATE);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -51,6 +63,7 @@ export function App() {
     dac_filters: [],
     eq_presets: [],
     bt_codec_bits: [],
+    supported_devices: [],
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -101,9 +114,30 @@ export function App() {
     runCmd(() => invoke<AppSettings>("set_app_settings", { settings: next }), setSettings);
   }
 
-  const isBle = state.connected && state.transport === "ble";
+  const caps = state.capabilities;
+  const canControl = state.connected;
   const maxVol = state.volume_steps === "steps120" ? 120 : 60;
   const pillStatus = state.connected ? "connected" : state.stale ? "stale" : "idle";
+
+  const showAudioDacCard =
+    !state.connected ||
+    !caps ||
+    caps.has_volume ||
+    caps.has_gain ||
+    caps.has_dac_filter ||
+    caps.has_eq_switch;
+
+  const showDisplaySystemCard =
+    !state.connected ||
+    !caps ||
+    caps.has_display ||
+    caps.has_screen_rotation ||
+    caps.has_charge_protection ||
+    caps.has_bt_multipoint ||
+    caps.has_uac_mode ||
+    caps.has_car_mode;
+
+  const showPeqCard = !state.connected || !caps || caps.has_peq;
 
   return (
     <main className="content-grid">
@@ -176,349 +210,394 @@ export function App() {
       )}
 
       <section className="metrics-grid" aria-label="Live telemetry" data-stale={state.stale ? "true" : "false"}>
-        <div className="metric-card">
-          <span className="metric-label">Battery</span>
-          <span className="metric-value">
-            {state.battery_percent !== null ? `${state.battery_percent}%` : "—"}
-          </span>
-        </div>
-        <div className="metric-card">
-          <span className="metric-label">
-            {state.transport === "usb_hid" ? "USB Audio Stream" : "Codec"}
-          </span>
-          <span className="metric-value">
-            {state.transport === "usb_hid"
-              ? formatUsbStream(state.usb_audio_format)
-              : formatCodec(state.active_codec)}
-          </span>
-        </div>
-        <div className="metric-card">
-          <span className="metric-label">Volume</span>
-          <span className="metric-value">
-            {state.volume !== null ? `${state.volume} / ${maxVol}` : "—"}
-          </span>
-        </div>
-        <div className="metric-card">
-          <span className="metric-label">Firmware</span>
-          <span className="metric-value">
-            {state.firmware_version ? `v${state.firmware_version}` : "—"}
-          </span>
-        </div>
+        {(!state.connected || !caps || caps.has_battery) && (
+          <div className="metric-card">
+            <span className="metric-label">Battery</span>
+            <span className="metric-value">
+              {state.battery_percent !== null ? `${state.battery_percent}%` : "—"}
+            </span>
+          </div>
+        )}
+
+        {(!state.connected || !caps || caps.has_bluetooth_codec || caps.has_usb_audio_stream) && (
+          <div className="metric-card">
+            <span className="metric-label">
+              {caps?.has_usb_audio_stream || state.transport === "usb_hid" ? "USB Audio Stream" : "Codec"}
+            </span>
+            <span className="metric-value">
+              {caps?.has_usb_audio_stream || state.transport === "usb_hid"
+                ? formatUsbStream(state.usb_audio_format)
+                : formatCodec(state.active_codec)}
+            </span>
+          </div>
+        )}
+
+        {(!state.connected || !caps || caps.has_volume) && (
+          <div className="metric-card">
+            <span className="metric-label">Volume</span>
+            <span className="metric-value">
+              {state.volume !== null ? `${state.volume} / ${maxVol}` : "—"}
+            </span>
+          </div>
+        )}
+
+        {(!state.connected || state.firmware_version !== null) && (
+          <div className="metric-card">
+            <span className="metric-label">Firmware</span>
+            <span className="metric-value">
+              {state.firmware_version ? `v${state.firmware_version}` : "—"}
+            </span>
+          </div>
+        )}
       </section>
 
-      <section className="cards-grid">
-        <article className="card">
-          <h2>Audio &amp; DAC</h2>
+      {(showAudioDacCard || showDisplaySystemCard) && (
+        <section className="cards-grid">
+          {showAudioDacCard && (
+            <article className="card">
+              <h2>Audio &amp; DAC</h2>
 
-          <div className="row-col">
-            <div className="row">
-              <span className="label">Volume</span>
-              <span className="tabular">{state.volume ?? "—"}</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={maxVol}
-              value={state.volume ?? 0}
-              disabled={!isBle || busy}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setState((s) => ({ ...s, volume: v }));
-              }}
-              onPointerUp={(e) => {
-                const v = Number((e.target as HTMLInputElement).value);
-                runCmd(() => invoke<DeviceState>("set_volume", { value: v }), setState);
-              }}
-              onKeyUp={(e) => {
-                const v = Number((e.target as HTMLInputElement).value);
-                runCmd(() => invoke<DeviceState>("set_volume", { value: v }), setState);
-              }}
-            />
-          </div>
+              {(!caps || caps.has_volume) && (
+                <div className="row-col">
+                  <div className="row">
+                    <span className="label">Volume</span>
+                    <span className="tabular">{state.volume ?? "—"}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={maxVol}
+                    value={state.volume ?? 0}
+                    disabled={!canControl || busy}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setState((s) => ({ ...s, volume: v }));
+                    }}
+                    onPointerUp={(e) => {
+                      const v = Number((e.target as HTMLInputElement).value);
+                      runCmd(() => invoke<DeviceState>("set_volume", { value: v }), setState);
+                    }}
+                    onKeyUp={(e) => {
+                      const v = Number((e.target as HTMLInputElement).value);
+                      runCmd(() => invoke<DeviceState>("set_volume", { value: v }), setState);
+                    }}
+                  />
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">Gain</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.gain === "low"}
-                disabled={!isBle || busy}
-                onClick={() => runCmd(() => invoke<DeviceState>("set_gain", { high: false }), setState)}
-              >
-                Low
-              </button>
-              <button
-                aria-pressed={state.gain === "high"}
-                disabled={!isBle || busy}
-                onClick={() => runCmd(() => invoke<DeviceState>("set_gain", { high: true }), setState)}
-              >
-                High
-              </button>
-            </div>
-          </div>
+              {(!caps || caps.has_gain) && (
+                <div className="row">
+                  <span className="label">Gain</span>
+                  <div className="segmented">
+                    <button
+                      aria-pressed={state.gain === "low"}
+                      disabled={!canControl || busy}
+                      onClick={() => runCmd(() => invoke<DeviceState>("set_gain", { high: false }), setState)}
+                    >
+                      Low
+                    </button>
+                    <button
+                      aria-pressed={state.gain === "high"}
+                      disabled={!canControl || busy}
+                      onClick={() => runCmd(() => invoke<DeviceState>("set_gain", { high: true }), setState)}
+                    >
+                      High
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">DAC Filter (ESS)</span>
-            <select
-              disabled={!isBle || busy}
-              value={state.dac_filter ?? 0}
-              onChange={(e) =>
-                runCmd(() => invoke<DeviceState>("set_dac_filter", { id: Number(e.target.value) }), setState)
-              }
-            >
-              {catalog.dac_filters.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.id}: {f.name}
-                </option>
-              ))}
-            </select>
-          </div>
+              {(!caps || caps.has_dac_filter) && (
+                <div className="row">
+                  <span className="label">DAC Filter (ESS)</span>
+                  <select
+                    disabled={!canControl || busy}
+                    value={state.dac_filter ?? 0}
+                    onChange={(e) =>
+                      runCmd(() => invoke<DeviceState>("set_dac_filter", { id: Number(e.target.value) }), setState)
+                    }
+                  >
+                    {catalog.dac_filters.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.id}: {f.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">Volume Steps</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.volume_steps === "steps60"}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_volume_steps", { steps120: false }), setState)
-                }
-              >
-                60
-              </button>
-              <button
-                aria-pressed={state.volume_steps === "steps120"}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_volume_steps", { steps120: true }), setState)
-                }
-              >
-                120
-              </button>
-            </div>
-          </div>
+              {(!caps || caps.volume_scales.length > 1) && (
+                <div className="row">
+                  <span className="label">Volume Steps</span>
+                  <div className="segmented">
+                    <button
+                      aria-pressed={state.volume_steps === "steps60"}
+                      disabled={!canControl || busy}
+                      onClick={() =>
+                        runCmd(() => invoke<DeviceState>("set_volume_steps", { steps120: false }), setState)
+                      }
+                    >
+                      60
+                    </button>
+                    <button
+                      aria-pressed={state.volume_steps === "steps120"}
+                      disabled={!canControl || busy}
+                      onClick={() =>
+                        runCmd(() => invoke<DeviceState>("set_volume_steps", { steps120: true }), setState)
+                      }
+                    >
+                      120
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">Bluetooth EQ</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.eq_enabled === false}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_eq_enabled", { enabled: false }), setState)
-                }
-              >
-                OFF
-              </button>
-              <button
-                aria-pressed={state.eq_enabled === true}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_eq_enabled", { enabled: true }), setState)
-                }
-              >
-                ON
-              </button>
-            </div>
-          </div>
+              {(!caps || caps.has_eq_switch) && (
+                <>
+                  <div className="row">
+                    <span className="label">EQ Switch</span>
+                    <div className="segmented">
+                      <button
+                        aria-pressed={state.eq_enabled === false}
+                        disabled={!canControl || busy}
+                        onClick={() =>
+                          runCmd(() => invoke<DeviceState>("set_eq_enabled", { enabled: false }), setState)
+                        }
+                      >
+                        OFF
+                      </button>
+                      <button
+                        aria-pressed={state.eq_enabled === true}
+                        disabled={!canControl || busy}
+                        onClick={() =>
+                          runCmd(() => invoke<DeviceState>("set_eq_enabled", { enabled: true }), setState)
+                        }
+                      >
+                        ON
+                      </button>
+                    </div>
+                  </div>
 
-          <div className="row">
-            <span className="label">EQ Preset</span>
-            <select
-              disabled={!isBle || busy}
-              value={state.eq_preset ?? 240}
-              onChange={(e) =>
-                runCmd(() => invoke<DeviceState>("set_eq_preset", { id: Number(e.target.value) }), setState)
-              }
-            >
-              {catalog.eq_presets.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        </article>
+                  <div className="row">
+                    <span className="label">EQ Preset</span>
+                    <select
+                      disabled={!canControl || busy}
+                      value={state.eq_preset ?? 240}
+                      onChange={(e) =>
+                        runCmd(() => invoke<DeviceState>("set_eq_preset", { id: Number(e.target.value) }), setState)
+                      }
+                    >
+                      {catalog.eq_presets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )}
+            </article>
+          )}
 
-        <article className="card">
-          <h2>Display &amp; System</h2>
+          {showDisplaySystemCard && (
+            <article className="card">
+              <h2>Display &amp; System</h2>
 
-          <div className="row-col">
-            <div className="row">
-              <span className="label">Brightness</span>
-              <span className="tabular">{state.brightness !== null ? `${state.brightness} / 5` : "—"}</span>
-            </div>
-            <input
-              type="range"
-              min={1}
-              max={5}
-              step={1}
-              value={state.brightness ?? 2}
-              disabled={!isBle || busy}
-              onChange={(e) => setState((s) => ({ ...s, brightness: Number(e.target.value) }))}
-              onPointerUp={(e) =>
-                runCmd(
-                  () => invoke<DeviceState>("set_brightness", { level: Number((e.target as HTMLInputElement).value) }),
-                  setState,
-                )
-              }
-              onKeyUp={(e) =>
-                runCmd(
-                  () => invoke<DeviceState>("set_brightness", { level: Number((e.target as HTMLInputElement).value) }),
-                  setState,
-                )
-              }
-            />
-          </div>
+              {(!caps || caps.has_display) && (
+                <>
+                  <div className="row-col">
+                    <div className="row">
+                      <span className="label">Brightness</span>
+                      <span className="tabular">{state.brightness !== null ? `${state.brightness} / 5` : "—"}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={5}
+                      step={1}
+                      value={state.brightness ?? 2}
+                      disabled={!canControl || busy}
+                      onChange={(e) => setState((s) => ({ ...s, brightness: Number(e.target.value) }))}
+                      onPointerUp={(e) =>
+                        runCmd(
+                          () => invoke<DeviceState>("set_brightness", { level: Number((e.target as HTMLInputElement).value) }),
+                          setState,
+                        )
+                      }
+                      onKeyUp={(e) =>
+                        runCmd(
+                          () => invoke<DeviceState>("set_brightness", { level: Number((e.target as HTMLInputElement).value) }),
+                          setState,
+                        )
+                      }
+                    />
+                  </div>
 
-          <div className="row">
-            <span className="label">Screen Timeout</span>
-            <select
-              disabled={!isBle || busy}
-              value={state.screen_timeout_sec ?? 15}
-              onChange={(e) =>
-                runCmd(
-                  () => invoke<DeviceState>("set_screen_timeout", { seconds: Number(e.target.value) }),
-                  setState,
-                )
-              }
-            >
-              {(() => {
-                const base = [5, 10, 15, 20, 25, 30];
-                const cur = state.screen_timeout_sec;
-                const opts = cur !== null && !base.includes(cur) ? [...base, cur].sort((a, b) => a - b) : base;
-                return opts.map((s) => (
-                  <option key={s} value={s}>
-                    {s === 0 ? "Never" : `${s}s`}
-                  </option>
-                ));
-              })()}
-            </select>
-          </div>
+                  <div className="row">
+                    <span className="label">Screen Timeout</span>
+                    <select
+                      disabled={!canControl || busy}
+                      value={state.screen_timeout_sec ?? 15}
+                      onChange={(e) =>
+                        runCmd(
+                          () => invoke<DeviceState>("set_screen_timeout", { seconds: Number(e.target.value) }),
+                          setState,
+                        )
+                      }
+                    >
+                      {(() => {
+                        const base = [5, 10, 15, 20, 25, 30];
+                        const cur = state.screen_timeout_sec;
+                        const opts = cur !== null && !base.includes(cur) ? [...base, cur].sort((a, b) => a - b) : base;
+                        return opts.map((s) => (
+                          <option key={s} value={s}>
+                            {s === 0 ? "Never" : `${s}s`}
+                          </option>
+                        ));
+                      })()}
+                    </select>
+                  </div>
+                </>
+              )}
 
-          <div className="row">
-            <span className="label">Screen Rotation</span>
-            <div className="segmented">
-              {[
-                { code: 0, key: "deg0", label: "0°" },
-                { code: 1, key: "deg90", label: "90°" },
-                { code: 2, key: "deg180", label: "180°" },
-                { code: 3, key: "deg270", label: "270°" },
-              ].map((r) => (
-                <button
-                  key={r.code}
-                  aria-pressed={state.screen_rotation === r.key}
-                  disabled={!isBle || busy}
-                  onClick={() =>
-                    runCmd(() => invoke<DeviceState>("set_screen_rotation", { code: r.code }), setState)
-                  }
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
-          </div>
+              {(!caps || caps.has_screen_rotation) && (
+                <div className="row">
+                  <span className="label">Screen Rotation</span>
+                  <div className="segmented">
+                    {[
+                      { code: 0, key: "deg0", label: "0°" },
+                      { code: 1, key: "deg90", label: "90°" },
+                      { code: 2, key: "deg180", label: "180°" },
+                      { code: 3, key: "deg270", label: "270°" },
+                    ].map((r) => (
+                      <button
+                        key={r.code}
+                        aria-pressed={state.screen_rotation === r.key}
+                        disabled={!canControl || busy}
+                        onClick={() =>
+                          runCmd(() => invoke<DeviceState>("set_screen_rotation", { code: r.code }), setState)
+                        }
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">Charge Protection</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.charge_protection === false}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_charge_protection", { enabled: false }), setState)
-                }
-              >
-                OFF
-              </button>
-              <button
-                aria-pressed={state.charge_protection === true}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_charge_protection", { enabled: true }), setState)
-                }
-              >
-                ON
-              </button>
-            </div>
-          </div>
+              {(!caps || caps.has_charge_protection) && (
+                <div className="row">
+                  <span className="label">Charge Protection</span>
+                  <div className="segmented">
+                    <button
+                      aria-pressed={state.charge_protection === false}
+                      disabled={!canControl || busy}
+                      onClick={() =>
+                        runCmd(() => invoke<DeviceState>("set_charge_protection", { enabled: false }), setState)
+                      }
+                    >
+                      OFF
+                    </button>
+                    <button
+                      aria-pressed={state.charge_protection === true}
+                      disabled={!canControl || busy}
+                      onClick={() =>
+                        runCmd(() => invoke<DeviceState>("set_charge_protection", { enabled: true }), setState)
+                      }
+                    >
+                      ON
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">BT Multipoint</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.bt_multipoint === false}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_bt_multipoint", { enabled: false }), setState)
-                }
-              >
-                OFF
-              </button>
-              <button
-                aria-pressed={state.bt_multipoint === true}
-                disabled={!isBle || busy}
-                onClick={() =>
-                  runCmd(() => invoke<DeviceState>("set_bt_multipoint", { enabled: true }), setState)
-                }
-              >
-                ON
-              </button>
-            </div>
-          </div>
+              {(!caps || caps.has_bt_multipoint) && (
+                <div className="row">
+                  <span className="label">BT Multipoint</span>
+                  <div className="segmented">
+                    <button
+                      aria-pressed={state.bt_multipoint === false}
+                      disabled={!canControl || busy}
+                      onClick={() =>
+                        runCmd(() => invoke<DeviceState>("set_bt_multipoint", { enabled: false }), setState)
+                      }
+                    >
+                      OFF
+                    </button>
+                    <button
+                      aria-pressed={state.bt_multipoint === true}
+                      disabled={!canControl || busy}
+                      onClick={() =>
+                        runCmd(() => invoke<DeviceState>("set_bt_multipoint", { enabled: true }), setState)
+                      }
+                    >
+                      ON
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">UAC Mode</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.uac_mode === "uac1"}
-                disabled={!isBle || busy}
-                onClick={() => runCmd(() => invoke<DeviceState>("set_uac_mode", { uac2: false }), setState)}
-              >
-                UAC 1.0
-              </button>
-              <button
-                aria-pressed={state.uac_mode === "uac2"}
-                disabled={!isBle || busy}
-                onClick={() => runCmd(() => invoke<DeviceState>("set_uac_mode", { uac2: true }), setState)}
-              >
-                UAC 2.0
-              </button>
-            </div>
-          </div>
+              {(!caps || caps.has_uac_mode) && (
+                <div className="row">
+                  <span className="label">UAC Mode</span>
+                  <div className="segmented">
+                    <button
+                      aria-pressed={state.uac_mode === "uac1"}
+                      disabled={!canControl || busy}
+                      onClick={() => runCmd(() => invoke<DeviceState>("set_uac_mode", { uac2: false }), setState)}
+                    >
+                      UAC 1.0
+                    </button>
+                    <button
+                      aria-pressed={state.uac_mode === "uac2"}
+                      disabled={!canControl || busy}
+                      onClick={() => runCmd(() => invoke<DeviceState>("set_uac_mode", { uac2: true }), setState)}
+                    >
+                      UAC 2.0
+                    </button>
+                  </div>
+                </div>
+              )}
 
-          <div className="row">
-            <span className="label">Car Mode</span>
-            <div className="segmented">
-              <button
-                aria-pressed={state.car_mode === false}
-                disabled={!isBle || busy}
-                onClick={() => runCmd(() => invoke<DeviceState>("set_car_mode", { enabled: false }), setState)}
-              >
-                OFF
-              </button>
-              <button
-                aria-pressed={state.car_mode === true}
-                disabled={!isBle || busy}
-                onClick={() => runCmd(() => invoke<DeviceState>("set_car_mode", { enabled: true }), setState)}
-              >
-                ON
-              </button>
-            </div>
-          </div>
-        </article>
-      </section>
+              {(!caps || caps.has_car_mode) && (
+                <div className="row">
+                  <span className="label">Car Mode</span>
+                  <div className="segmented">
+                    <button
+                      aria-pressed={state.car_mode === false}
+                      disabled={!canControl || busy}
+                      onClick={() => runCmd(() => invoke<DeviceState>("set_car_mode", { enabled: false }), setState)}
+                    >
+                      OFF
+                    </button>
+                    <button
+                      aria-pressed={state.car_mode === true}
+                      disabled={!canControl || busy}
+                      onClick={() => runCmd(() => invoke<DeviceState>("set_car_mode", { enabled: true }), setState)}
+                    >
+                      ON
+                    </button>
+                  </div>
+                </div>
+              )}
+            </article>
+          )}
+        </section>
+      )}
 
-      <PeqEditor
-        state={state}
-        catalog={catalog}
-        profiles={profiles}
-        busy={busy}
-        onStateChange={setState}
-        onLocalPatch={(updater) => setState(updater)}
-        onProfilesChange={setProfiles}
-        onError={setError}
-        runCmd={runCmd}
-      />
+      {showPeqCard && (
+        <PeqEditor
+          state={state}
+          catalog={catalog}
+          profiles={profiles}
+          busy={busy}
+          onStateChange={setState}
+          onLocalPatch={(updater) => setState(updater)}
+          onProfilesChange={setProfiles}
+          onError={setError}
+          runCmd={runCmd}
+        />
+      )}
 
       <AdvancedSettings
         state={state}
@@ -612,6 +691,36 @@ export function App() {
           BLE battery changes arrive immediately via Battery Service (0x2A19) notifications. USB sample rate &amp; bit depth are read live from the OS audio engine.
         </p>
       </article>
+
+      {catalog.supported_devices.length > 0 && (
+        <details className="card devices-details">
+          <summary className="devices-summary">
+            <span>Supported DAC/AMP Drivers ({catalog.supported_devices.length})</span>
+            <span className="label">Multi-DAC Registry</span>
+          </summary>
+          <div className="devices-grid">
+            {catalog.supported_devices.map((d) => {
+              const active = state.connected && state.driver_id === d.id;
+              return (
+                <div key={d.id} className="device-item" data-active={active ? "true" : "false"}>
+                  <div className="row">
+                    <strong>{d.model}</strong>
+                    {d.verified_on_hardware && (
+                      <span className="pill" data-status="connected">
+                        Verified
+                      </span>
+                    )}
+                  </div>
+                  <div className="device-tags">
+                    {d.ble_protocol && <span className="tag">{formatProtocolLabel(d.ble_protocol)}</span>}
+                    {d.usb_protocol && <span className="tag">{formatProtocolLabel(d.usb_protocol)}</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
     </main>
   );
 }

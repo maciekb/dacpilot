@@ -97,6 +97,12 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 | GetFilter (`0x040101`) | `00 1d cc 04 01 01` | `00 1d cd 04 01 01 00` | `0x00` → **Filter 0** |
 | GetBrightness (`0x050501`) | `00 1d cc 05 05 01` | `00 1d cd 05 05 01 00` / `04` | Indeks `0..4` → **poziom 1..5 / 5** |
 | GetScreenTimeout (`0x050601`) | `00 1d cc 05 06 01` | `00 1d cd 05 06 01 00` / `05` | Indeks `0..5` → **(raw + 1) × 5 s = 5..30 s** |
+| GetChannelBalance (`0x020601`) | `00 1d cc 02 06 01` | `00 1d cd 02 06 01 00 00` | 2 B: `[side (0=L/Center, 1=R), mag (0..12)]` → **0 dB** |
+| GetDistortionComp (`0x040301`) | `00 1d cc 04 03 01` | `00 1d cd 04 03 01 00 00 00` | 3 B: `[active, h2 (0..5), h3 (0..5)]` → **H2=0, H3=0** |
+| GetEqMasterGain (`0x030e01`) | `00 1d cc 03 0e 01` | `00 1d cd 03 0e 01 00 00` | 2 B `i16 BE` (`dB × 10`) → **0.0 dB** |
+| GetEqBand (`0x030d01`) | `00 1d cc 03 0d 01 00 0a` | `00 1d cd 03 0d 01 05 05 00 00 03 e8 00 47 00` *(10 ramek)* | Pasmo 5: **1000 Hz, 0.0 dB, Q=0.71, PK** |
+| GetDeviceName (`0x080101`) | `00 1d cc 08 01 01` | `ff 0a 46 49 49 4f 20 42 54 52` + `31 37 ff` *(2 ramki)* | UTF-8 (`len=10`) → **`FIIO BTR17`** |
+| GetBtCodecsSupported (`0x080401`) | `00 1d cc 08 04 01` | `00 1d cd 08 04 01 2f` | Maska `0x2f` → **aptX Adaptive, AAC, LDAC, aptX, aptX-HD** |
 
 ---
 
@@ -110,7 +116,7 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 | Wersja FW | `0x000201` | — | 2 bajty: `[major, minor]` (np. `01 1c` = `1.28`) |
 | Poziom baterii | `0x000301` | — | 1 bajt: `0..100` (%) |
 | Aktywny kodek BT | `0x080201` | — | `0`: N/A, `1`: SBC, `2`: AAC, `3`: aptX, `4`: aptX-LL, `5`: aptX-HD, `6`: aptX-Adaptive, `7`: LDAC, `8`: LHDC, `9`: aptX-Lossless, `10`: LC3, `11`: aptX-Lite |
-| Nazwa urządzenia BT | `0x080101` | `0x180101` | UTF-8, max 24 B (`parseRulerType=1`, może być dzielona na ramki przy odczycie z flagą `0xFF`) |
+| Nazwa urządzenia BT | `0x080101` | `0x180101` | UTF-8, max 24 B; zweryfikowany odczyt wieloramkowy: `0xFF <total_len> <chunk0>` + `<chunk1> 0xFF` (`"FIIO BTR17"`) |
 | Wyłącz urządzenie | — | `0x110201` | Komenda wykonawcza *(nie wysyłać bez potwierdzenia użytkownika)* |
 | Reset fabryczny | — | `0x110301` | Komenda wykonawcza *(destrukcyjna)* |
 | Wyczyść listę parowań | — | `0x110401` | Komenda wykonawcza *(destrukcyjna)* |
@@ -123,10 +129,10 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 | Głośność główna (`device_volume`) | `0x020101` | `0x120101` | `0..60` (lub `0..120`), krok `1` |
 | Głośność rozmów (`vol_call`) | `0x020201` | `0x120201` | `0..60` (lub `0..120`), krok `1` |
 | Głośność komunikatów (`vol_tip`) | `0x020301` | `0x120301` | `0..60` (lub `0..120`), krok `1` |
-| Balans kanałów (`channel_balance`) | `0x020601` | `0x120601` | Zakres ±12 dB, krok `1` |
+| Balans kanałów (`channel_balance`) | `0x020601` | `0x120601` | Zweryfikowane na żywo (`GET`): 2 B `[side (0=L/Center, 1=R), mag (0..12)]`, zakres ±12 dB |
 | Wzmocnienie (`gain_level`) | `0x031001` | `0x131001` | `0`: Low Gain, `1`: High Gain |
 | Filtr DAC (`filter`) | `0x040101` | `0x140101` | `0..7` (8 filtrów ESS: Minimum phase, Apodizing fast, Fast-linear phase, Low ripple fast, Slow-linear phase, Fast-minimum, Slow-minimum, Low Dispersion S) |
-| Kompensacja zniekształceń H2/H3 | `0x040301` | `0x140301` | Dwa suwaki (`distortion_2`, `distortion_3`), zakres `0..5`, krok `1` |
+| Kompensacja zniekształceń H2/H3 | `0x040301` | `0x140301` | Zweryfikowane na żywo (`GET`): 3 B `[active, h2 (0..5), h3 (0..5)]` |
 
 ### 3.3. Bluetooth PEQ (10 pasm)
 * Liczba pasm: `10`, zakres wzmocnienia: `-12.0 .. +12.0 dB` (krok `0.1 dB`), typy filtrów: `0 = PK`, `1 = LSC`, `2 = HSC`.
@@ -188,6 +194,8 @@ Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raport
 
 ---
 
-## 5. Elementy do potwierdzenia w trakcie implementacji (`unknown`)
-1. Dokładny format binarny payloadu dla BT PEQ `0x030d01` / `0x130d01` (`eqBand`), `0x030e01` (`masterGain`), `0x020601` (`channel_balance`) oraz `0x040301` (`distortion_compensation`) — najprościej zweryfikować jednym odczytem `GET` na żywym BTR17.
-2. Czy przez USB HID (`Report ID 0x07`) poza komendami PEQ `21..26` działają również inne komendy statusowe (np. Gain, Filtry, Jasność, próbkowanie PCM/DSD) lub czy w trybie USB można odczytywać częstotliwość próbkowania bezpośrednio z OS Audio API (CoreAudio / WASAPI / PipeWire).
+## 5. Elementy otwarte / do weryfikacji przy zapisie i na kolejnych modelach
+1. Zapis `SET` na żywym BTR17 v1.28 dla komend wielobajtowych zweryfikowanych dotąd przez `GET`: `0x130d01` (`eqBand`), `0x120601` (`channel_balance`), `0x140301` (`distortion_compensation`) oraz `0x180101` (`device_name`).
+2. `0x030c01` (`editEqName`) zwraca timeout dla payloadów `[]`, `[160]`, `[0, 10]`, `[160, 10]`, `[0, 1]` na BTR17 FW v1.28 — jeśli firmware obsługuje własne nazwy presetów, wymaga innego argumentu.
+3. Weryfikacja sprzętowa pozostałych rodzin zarejestrowanych w `DriverRegistry` (`BT_GAIA_V3_1`, czyste dongle FiiO USB HID `KA17`/`KA15`/`QX13`/`JA11`, starsze GAIA v1/v2 `K9`/`BTA30 Pro`/`BTR5`, `Qudelix-5K`) — w tym dokładnych map `VID/PID` i kodów komend.
+*(Odczyt próbkowania i głębi bitowej w trybie USB został rozwiązany przez OS Audio API w `crates/dacpilot-transport/src/os_audio.rs`: CoreAudio / WASAPI / ALSA).*

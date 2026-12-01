@@ -7,8 +7,17 @@ pub const BTR17_HID_REPORT_ID: u8 = 0x07;
 pub const BTR17_HID_REPORT_LEN: usize = 33; // 1B report ID + 32B payload
 
 pub mod hid_cmd {
+    // Extended dongle status/control commands (KA17, KA15, QX13 — return zero stubs on BTR17)
+    pub const GAIN: u8 = 0x02;
+    pub const DAC_FILTER: u8 = 0x03;
+    pub const VOLUME: u8 = 0x04;
+    pub const BRIGHTNESS: u8 = 0x06;
+    pub const CHANNEL_BALANCE: u8 = 0x08;
+    pub const UAC_MODE: u8 = 0x0A;
+
+    // UAC PEQ commands (verified live on BTR17 and shared across FiiO USB HID family)
     pub const PEQ_BAND: u8 = 21; // 0x15
-    pub const EQ_PRESET: u8 = 22; // 0x16 (0=OFF, 160..169=USER1..10)
+    pub const EQ_PRESET: u8 = 22; // 0x16 (0=OFF, 160..169=USER1..10, 240=Bypass)
     pub const MASTER_GAIN: u8 = 23; // 0x17
     pub const BAND_COUNT: u8 = 24; // 0x18 (returns 0x0a = 10 on BTR17)
     pub const SAVE_TO_DAC: u8 = 25; // 0x19
@@ -80,6 +89,12 @@ pub fn encode_save_to_dac() -> [u8; BTR17_HID_REPORT_LEN] {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UsbHidEvent {
+    Gain(u8),
+    DacFilter(u8),
+    Volume(u8),
+    Brightness(u8),
+    ChannelBalance(i8),
+    UacMode(u8),
     Band(PeqBand),
     EqPreset(u8),
     MasterGainDb(f32),
@@ -105,6 +120,12 @@ pub fn decode_input_report(raw: &[u8]) -> Option<UsbHidEvent> {
     let cmd = data[4];
     let len = data[5];
     match (cmd, len) {
+        (hid_cmd::GAIN, 1) => Some(UsbHidEvent::Gain(data[6])),
+        (hid_cmd::DAC_FILTER, 1) => Some(UsbHidEvent::DacFilter(data[6])),
+        (hid_cmd::VOLUME, 1) => Some(UsbHidEvent::Volume(data[6])),
+        (hid_cmd::BRIGHTNESS, 1) => Some(UsbHidEvent::Brightness(data[6])),
+        (hid_cmd::CHANNEL_BALANCE, 1) => Some(UsbHidEvent::ChannelBalance(data[6] as i8)),
+        (hid_cmd::UAC_MODE, 1) => Some(UsbHidEvent::UacMode(data[6])),
         (hid_cmd::PEQ_BAND, 8) if data.len() >= 14 => {
             let index = data[6];
             let gain_raw = i16::from_be_bytes([data[7], data[8]]);
