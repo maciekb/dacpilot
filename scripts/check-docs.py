@@ -94,7 +94,7 @@ def cli_help(binary, *arguments):
 
 def help_section(help_text, heading):
     section = help_text.split(f"\n{heading}:\n", 1)[1]
-    return section.split("\n\n", 1)[0].splitlines()
+    return re.split(r"^\S", section, maxsplit=1, flags=re.M)[0].strip("\n").splitlines()
 
 
 def cli_entries(binary):
@@ -106,8 +106,10 @@ def cli_entries(binary):
         signatures[name] = re.search(r"^Usage: (.+)$", help_text, re.M)[1]
 
     for line in help_section(root_help, "Options"):
-        signature = re.search(r"--[\w-]+(?: <[^>]+>)?", line)[0]
-        signatures[signature.split()[0]] = signature
+        flag = re.match(r"^\s+(?:-\w,\s+)?(--[\w-]+(?: <[^>]+>)?)", line)
+        if flag:
+            signature = flag[1]
+            signatures[signature.split()[0]] = signature
     return signatures
 
 
