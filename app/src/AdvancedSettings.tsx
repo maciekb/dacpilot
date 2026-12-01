@@ -1,85 +1,45 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 
+import { CommitSlider } from "./CommitSlider";
 import { ToggleSwitch } from "./ToggleSwitch";
-import type { DeviceState, StaticCatalog } from "./types";
+import type {
+  DangerAction,
+  DeviceCatalog,
+  DeviceCommand,
+  DeviceState,
+  ScreenRotation,
+} from "./types";
 
 interface AdvancedSettingsProps {
   state: DeviceState;
-  catalog: StaticCatalog;
+  catalog: DeviceCatalog;
   busy: boolean;
-  onStateChange: (next: DeviceState) => void;
   onLocalPatch: (updater: (prev: DeviceState) => DeviceState) => void;
-  runCmd: <T>(fn: () => Promise<T>, onOk?: (res: T) => void) => Promise<void>;
+  onCommand: (command: DeviceCommand) => Promise<void>;
+  onDanger: (action: DangerAction) => Promise<void>;
 }
 
-type DangerActionKind = "power_off" | "clear_pairing" | "factory_reset";
-
-const PREV_SINGLE_OPTS = [
-  { id: 0, label: "Volume +" },
-  { id: 1, label: "Previous Track" },
-  { id: 3, label: "Switch EQ" },
-];
-
-const PREV_DOUBLE_OPTS = [
-  { id: 0, label: "Volume +" },
-  { id: 1, label: "Previous Track" },
-  { id: 2, label: "Switch EQ" },
-];
-
-const NEXT_OPTS = [
-  { id: 0, label: "Volume −" },
-  { id: 1, label: "Next Track" },
-  { id: 2, label: "Switch EQ" },
-];
-
-const WHEEL_DOUBLE_OPTS = [
-  { id: 0, label: "Default" },
-  { id: 1, label: "Next Track" },
+const ROTATION_OPTIONS: { rotation: ScreenRotation; label: string }[] = [
+  { rotation: "deg0", label: "0°" },
+  { rotation: "deg90", label: "90°" },
+  { rotation: "deg180", label: "180°" },
+  { rotation: "deg270", label: "270°" },
 ];
 
 export function AdvancedSettings({
   state,
   catalog,
   busy,
-  onStateChange,
   onLocalPatch,
-  runCmd,
+  onCommand,
+  onDanger,
 }: AdvancedSettingsProps) {
   const caps = state.capabilities;
+  const sections = state.display.sections;
   const canControl = state.connected;
   const maxVol = state.volume_steps === "steps120" ? 120 : 60;
   const [nameDraft, setNameDraft] = useState(state.device_name ?? "");
-  const [armedDanger, setArmedDanger] = useState<DangerActionKind | null>(null);
-
-  const showDisplayPowerCard =
-    !state.connected ||
-    !caps ||
-    caps.has_display ||
-    caps.has_screen_rotation ||
-    caps.has_charge_protection ||
-    caps.has_idle_power_off ||
-    caps.has_car_mode;
-
-  const showAudioCard =
-    !state.connected ||
-    !caps ||
-    caps.volume_scales.length > 1 ||
-    caps.has_channel_balance ||
-    caps.has_volume_limit ||
-    caps.has_call_tip_volume ||
-    caps.has_distortion_comp;
-
-  const showBtButtonsCard =
-    !state.connected ||
-    !caps ||
-    caps.has_device_rename ||
-    caps.has_bt_codec_mask ||
-    caps.has_bt_multipoint ||
-    caps.has_uac_mode ||
-    caps.has_button_mapping;
-
-  const showDangerZone = !state.connected || !caps || caps.has_danger_zone;
+  const [armedDanger, setArmedDanger] = useState<DangerAction | null>(null);
 
   useEffect(() => {
     if (state.device_name !== null) {
@@ -103,10 +63,10 @@ export function AdvancedSettings({
   function toggleCodecBit(bit: number) {
     const next = (enabledMask & bit) !== 0 ? enabledMask & ~bit : enabledMask | bit;
     if (next === 0) return;
-    runCmd(() => invoke<DeviceState>("set_bt_codecs_mask", { mask: next }), onStateChange);
+    void onCommand({ type: "set_bt_codecs_mask", mask: next });
   }
 
-  function renderDangerButton(kind: DangerActionKind, label: string, confirmLabel: string) {
+  function renderDangerButton(kind: DangerAction, label: string, confirmLabel: string) {
     const armed = armedDanger === kind;
     return armed ? (
       <div className="actions">
@@ -115,10 +75,7 @@ export function AdvancedSettings({
           disabled={!canControl || busy}
           onClick={() => {
             setArmedDanger(null);
-            runCmd(
-              () => invoke<DeviceState>("danger_action", { action: kind, confirmToken: "CONFIRM" }),
-              onStateChange,
-            );
+            void onDanger(kind);
           }}
         >
           {confirmLabel}
@@ -140,7 +97,7 @@ export function AdvancedSettings({
 
   return (
     <>
-      {showDisplayPowerCard && (
+      {sections.display_power_card && (
         <article className="card">
           <h2>Display &amp; Power</h2>
           <div className="settings-list">
@@ -153,35 +110,14 @@ export function AdvancedSettings({
                       {state.brightness !== null ? `${state.brightness} / 5` : "—"}
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    aria-label="Display Brightness"
+                  <CommitSlider
+                    ariaLabel="Display Brightness"
                     min={1}
                     max={5}
-                    step={1}
                     value={state.brightness ?? 2}
                     disabled={!canControl || busy}
-                    onChange={(e) =>
-                      onLocalPatch((s) => ({ ...s, brightness: Number(e.target.value) }))
-                    }
-                    onPointerUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_brightness", {
-                            level: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
-                    }
-                    onKeyUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_brightness", {
-                            level: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
-                    }
+                    onDraftChange={(level) => onLocalPatch((s) => ({ ...s, brightness: level }))}
+                    onCommit={(level) => void onCommand({ type: "set_brightness", level })}
                   />
                 </div>
 
@@ -192,13 +128,7 @@ export function AdvancedSettings({
                     disabled={!canControl || busy}
                     value={state.screen_timeout_sec ?? 15}
                     onChange={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_screen_timeout", {
-                            seconds: Number(e.target.value),
-                          }),
-                        onStateChange,
-                      )
+                      void onCommand({ type: "set_screen_timeout", seconds: Number(e.target.value) })
                     }
                   >
                     {(() => {
@@ -222,7 +152,7 @@ export function AdvancedSettings({
                       aria-pressed={state.wake_screen_power_only === false}
                       disabled={!canControl || busy}
                       onClick={() =>
-                        runCmd(() => invoke<DeviceState>("set_wake_screen", { powerOnly: false }), onStateChange)
+                        void onCommand({ type: "set_wake_screen_power_only", power_only: false })
                       }
                     >
                       Any Button
@@ -231,7 +161,7 @@ export function AdvancedSettings({
                       aria-pressed={state.wake_screen_power_only === true}
                       disabled={!canControl || busy}
                       onClick={() =>
-                        runCmd(() => invoke<DeviceState>("set_wake_screen", { powerOnly: true }), onStateChange)
+                        void onCommand({ type: "set_wake_screen_power_only", power_only: true })
                       }
                     >
                       Power Only
@@ -245,18 +175,13 @@ export function AdvancedSettings({
               <div className="row">
                 <span>Screen Rotation</span>
                 <div className="segmented">
-                  {[
-                    { code: 0, key: "deg0", label: "0°" },
-                    { code: 1, key: "deg90", label: "90°" },
-                    { code: 2, key: "deg180", label: "180°" },
-                    { code: 3, key: "deg270", label: "270°" },
-                  ].map((r) => (
+                  {ROTATION_OPTIONS.map((r) => (
                     <button
-                      key={r.code}
-                      aria-pressed={state.screen_rotation === r.key}
+                      key={r.rotation}
+                      aria-pressed={state.screen_rotation === r.rotation}
                       disabled={!canControl || busy}
                       onClick={() =>
-                        runCmd(() => invoke<DeviceState>("set_screen_rotation", { code: r.code }), onStateChange)
+                        void onCommand({ type: "set_screen_rotation", rotation: r.rotation })
                       }
                     >
                       {r.label}
@@ -276,9 +201,7 @@ export function AdvancedSettings({
                   label="Charge Protection"
                   checked={state.charge_protection === true}
                   disabled={!canControl || busy}
-                  onChange={(enabled) =>
-                    runCmd(() => invoke<DeviceState>("set_charge_protection", { enabled }), onStateChange)
-                  }
+                  onChange={(enabled) => void onCommand({ type: "set_charge_protection", enabled })}
                 />
               </div>
             )}
@@ -295,36 +218,16 @@ export function AdvancedSettings({
                         : `${state.idle_power_off_min} min`}
                   </span>
                 </div>
-                <input
-                  type="range"
-                  aria-label="Idle Auto Power-Off"
+                <CommitSlider
+                  ariaLabel="Idle Auto Power-Off"
                   min={0}
                   max={30}
-                  step={1}
                   value={state.idle_power_off_min ?? 0}
                   disabled={!canControl || busy}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    onLocalPatch((s) => ({ ...s, idle_power_off_min: v }));
-                  }}
-                  onPointerUp={(e) =>
-                    runCmd(
-                      () =>
-                        invoke<DeviceState>("set_idle_power_off", {
-                          minutes: Number((e.target as HTMLInputElement).value),
-                        }),
-                      onStateChange,
-                    )
+                  onDraftChange={(minutes) =>
+                    onLocalPatch((s) => ({ ...s, idle_power_off_min: minutes }))
                   }
-                  onKeyUp={(e) =>
-                    runCmd(
-                      () =>
-                        invoke<DeviceState>("set_idle_power_off", {
-                          minutes: Number((e.target as HTMLInputElement).value),
-                        }),
-                      onStateChange,
-                    )
-                  }
+                  onCommit={(minutes) => void onCommand({ type: "set_idle_power_off", minutes })}
                 />
               </div>
             )}
@@ -339,9 +242,7 @@ export function AdvancedSettings({
                   label="Car Mode"
                   checked={state.car_mode === true}
                   disabled={!canControl || busy}
-                  onChange={(enabled) =>
-                    runCmd(() => invoke<DeviceState>("set_car_mode", { enabled }), onStateChange)
-                  }
+                  onChange={(enabled) => void onCommand({ type: "set_car_mode", enabled })}
                 />
               </div>
             )}
@@ -349,7 +250,7 @@ export function AdvancedSettings({
         </article>
       )}
 
-      {showAudioCard && (
+      {sections.audio_card && (
         <article className="card">
           <h2>Audio Fine-Tuning</h2>
           <div className="settings-list">
@@ -363,18 +264,14 @@ export function AdvancedSettings({
                   <button
                     aria-pressed={state.volume_steps === "steps60"}
                     disabled={!canControl || busy}
-                    onClick={() =>
-                      runCmd(() => invoke<DeviceState>("set_volume_steps", { steps120: false }), onStateChange)
-                    }
+                    onClick={() => void onCommand({ type: "set_volume_steps", steps: "steps60" })}
                   >
                     60
                   </button>
                   <button
                     aria-pressed={state.volume_steps === "steps120"}
                     disabled={!canControl || busy}
-                    onClick={() =>
-                      runCmd(() => invoke<DeviceState>("set_volume_steps", { steps120: true }), onStateChange)
-                    }
+                    onClick={() => void onCommand({ type: "set_volume_steps", steps: "steps120" })}
                   >
                     120
                   </button>
@@ -390,36 +287,14 @@ export function AdvancedSettings({
                     {state.volume_limit !== null ? `${state.volume_limit} / ${maxVol}` : "—"}
                   </span>
                 </div>
-                <input
-                  type="range"
-                  aria-label="Volume Limit"
+                <CommitSlider
+                  ariaLabel="Volume Limit"
                   min={20}
                   max={maxVol}
-                  step={1}
                   value={state.volume_limit ?? maxVol}
                   disabled={!canControl || busy}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    onLocalPatch((s) => ({ ...s, volume_limit: v }));
-                  }}
-                  onPointerUp={(e) =>
-                    runCmd(
-                      () =>
-                        invoke<DeviceState>("set_volume_limit", {
-                          limit: Number((e.target as HTMLInputElement).value),
-                        }),
-                      onStateChange,
-                    )
-                  }
-                  onKeyUp={(e) =>
-                    runCmd(
-                      () =>
-                        invoke<DeviceState>("set_volume_limit", {
-                          limit: Number((e.target as HTMLInputElement).value),
-                        }),
-                      onStateChange,
-                    )
-                  }
+                  onDraftChange={(limit) => onLocalPatch((s) => ({ ...s, volume_limit: limit }))}
+                  onCommit={(limit) => void onCommand({ type: "set_volume_limit", limit })}
                 />
               </div>
             )}
@@ -430,36 +305,14 @@ export function AdvancedSettings({
                   <span>Channel Balance</span>
                   <span className="tabular label">{balLabel}</span>
                 </div>
-                <input
-                  type="range"
-                  aria-label="Channel Balance"
+                <CommitSlider
+                  ariaLabel="Channel Balance"
                   min={-12}
                   max={12}
-                  step={1}
                   value={bal}
                   disabled={!canControl || busy}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    onLocalPatch((s) => ({ ...s, channel_balance_db: v }));
-                  }}
-                  onPointerUp={(e) =>
-                    runCmd(
-                      () =>
-                        invoke<DeviceState>("set_channel_balance", {
-                          db: Number((e.target as HTMLInputElement).value),
-                        }),
-                      onStateChange,
-                    )
-                  }
-                  onKeyUp={(e) =>
-                    runCmd(
-                      () =>
-                        invoke<DeviceState>("set_channel_balance", {
-                          db: Number((e.target as HTMLInputElement).value),
-                        }),
-                      onStateChange,
-                    )
-                  }
+                  onDraftChange={(db) => onLocalPatch((s) => ({ ...s, channel_balance_db: db }))}
+                  onCommit={(db) => void onCommand({ type: "set_channel_balance", db })}
                 />
               </div>
             )}
@@ -473,36 +326,14 @@ export function AdvancedSettings({
                       {state.call_volume !== null ? `${state.call_volume} / ${maxVol}` : "—"}
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    aria-label="Call Volume"
+                  <CommitSlider
+                    ariaLabel="Call Volume"
                     min={0}
                     max={maxVol}
-                    step={1}
                     value={state.call_volume ?? 0}
                     disabled={!canControl || busy}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      onLocalPatch((s) => ({ ...s, call_volume: v }));
-                    }}
-                    onPointerUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_call_volume", {
-                            value: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
-                    }
-                    onKeyUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_call_volume", {
-                            value: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
-                    }
+                    onDraftChange={(value) => onLocalPatch((s) => ({ ...s, call_volume: value }))}
+                    onCommit={(value) => void onCommand({ type: "set_call_volume", value })}
                   />
                 </div>
 
@@ -513,36 +344,14 @@ export function AdvancedSettings({
                       {state.tip_volume !== null ? `${state.tip_volume} / ${maxVol}` : "—"}
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    aria-label="Prompt / Tip Volume"
+                  <CommitSlider
+                    ariaLabel="Prompt / Tip Volume"
                     min={0}
                     max={maxVol}
-                    step={1}
                     value={state.tip_volume ?? 0}
                     disabled={!canControl || busy}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      onLocalPatch((s) => ({ ...s, tip_volume: v }));
-                    }}
-                    onPointerUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_tip_volume", {
-                            value: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
-                    }
-                    onKeyUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_tip_volume", {
-                            value: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
-                    }
+                    onDraftChange={(value) => onLocalPatch((s) => ({ ...s, tip_volume: value }))}
+                    onCommit={(value) => void onCommand({ type: "set_tip_volume", value })}
                   />
                 </div>
               </div>
@@ -555,37 +364,17 @@ export function AdvancedSettings({
                     <span>Harmonic Distortion H2</span>
                     <span className="tabular label">{h2} / 5</span>
                   </div>
-                  <input
-                    type="range"
-                    aria-label="Harmonic Distortion H2"
+                  <CommitSlider
+                    ariaLabel="Harmonic Distortion H2"
                     min={0}
                     max={5}
-                    step={1}
                     value={h2}
                     disabled={!canControl || busy}
-                    onChange={(e) => {
-                      const nextH2 = Number(e.target.value);
-                      onLocalPatch((s) => ({ ...s, distortion_h2: nextH2 }));
-                    }}
-                    onPointerUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_distortion_comp", {
-                            h2: Number((e.target as HTMLInputElement).value),
-                            h3,
-                          }),
-                        onStateChange,
-                      )
+                    onDraftChange={(nextH2) =>
+                      onLocalPatch((s) => ({ ...s, distortion_h2: nextH2 }))
                     }
-                    onKeyUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_distortion_comp", {
-                            h2: Number((e.target as HTMLInputElement).value),
-                            h3,
-                          }),
-                        onStateChange,
-                      )
+                    onCommit={(nextH2) =>
+                      void onCommand({ type: "set_distortion_comp", h2: nextH2, h3 })
                     }
                   />
                 </div>
@@ -595,37 +384,17 @@ export function AdvancedSettings({
                     <span>Harmonic Distortion H3</span>
                     <span className="tabular label">{h3} / 5</span>
                   </div>
-                  <input
-                    type="range"
-                    aria-label="Harmonic Distortion H3"
+                  <CommitSlider
+                    ariaLabel="Harmonic Distortion H3"
                     min={0}
                     max={5}
-                    step={1}
                     value={h3}
                     disabled={!canControl || busy}
-                    onChange={(e) => {
-                      const nextH3 = Number(e.target.value);
-                      onLocalPatch((s) => ({ ...s, distortion_h3: nextH3 }));
-                    }}
-                    onPointerUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_distortion_comp", {
-                            h2,
-                            h3: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
+                    onDraftChange={(nextH3) =>
+                      onLocalPatch((s) => ({ ...s, distortion_h3: nextH3 }))
                     }
-                    onKeyUp={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_distortion_comp", {
-                            h2,
-                            h3: Number((e.target as HTMLInputElement).value),
-                          }),
-                        onStateChange,
-                      )
+                    onCommit={(nextH3) =>
+                      void onCommand({ type: "set_distortion_comp", h2, h3: nextH3 })
                     }
                   />
                 </div>
@@ -635,7 +404,7 @@ export function AdvancedSettings({
         </article>
       )}
 
-      {showBtButtonsCard && (
+      {sections.bt_buttons_card && (
         <article className="card">
           <h2>Bluetooth, USB &amp; Hardware Buttons</h2>
           <div className="settings-list">
@@ -655,9 +424,7 @@ export function AdvancedSettings({
                   <button
                     className="btn"
                     disabled={!canControl || busy || nameDraft.trim().length === 0}
-                    onClick={() =>
-                      runCmd(() => invoke<DeviceState>("set_device_name", { name: nameDraft }), onStateChange)
-                    }
+                    onClick={() => void onCommand({ type: "set_device_name", name: nameDraft })}
                   >
                     Rename
                   </button>
@@ -699,9 +466,7 @@ export function AdvancedSettings({
                   label="BT Multipoint"
                   checked={state.bt_multipoint === true}
                   disabled={!canControl || busy}
-                  onChange={(enabled) =>
-                    runCmd(() => invoke<DeviceState>("set_bt_multipoint", { enabled }), onStateChange)
-                  }
+                  onChange={(enabled) => void onCommand({ type: "set_bt_multipoint", enabled })}
                 />
               </div>
             )}
@@ -716,18 +481,14 @@ export function AdvancedSettings({
                   <button
                     aria-pressed={state.uac_mode === "uac1"}
                     disabled={!canControl || busy}
-                    onClick={() =>
-                      runCmd(() => invoke<DeviceState>("set_uac_mode", { uac2: false }), onStateChange)
-                    }
+                    onClick={() => void onCommand({ type: "set_uac_mode", mode: "uac1" })}
                   >
                     UAC 1.0
                   </button>
                   <button
                     aria-pressed={state.uac_mode === "uac2"}
                     disabled={!canControl || busy}
-                    onClick={() =>
-                      runCmd(() => invoke<DeviceState>("set_uac_mode", { uac2: true }), onStateChange)
-                    }
+                    onClick={() => void onCommand({ type: "set_uac_mode", mode: "uac2" })}
                   >
                     UAC 2.0
                   </button>
@@ -744,10 +505,7 @@ export function AdvancedSettings({
                     checked={state.lockscreen_buttons === true}
                     disabled={!canControl || busy}
                     onChange={(enabled) =>
-                      runCmd(
-                        () => invoke<DeviceState>("set_lockscreen_buttons", { enabled }),
-                        onStateChange,
-                      )
+                      void onCommand({ type: "set_lockscreen_buttons", enabled })
                     }
                   />
                 </div>
@@ -760,17 +518,14 @@ export function AdvancedSettings({
                       disabled={!canControl || busy}
                       value={state.prev_single_action ?? 1}
                       onChange={(e) =>
-                        runCmd(
-                          () =>
-                            invoke<DeviceState>("set_button_mapping", {
-                              slot: "prev_single",
-                              action: Number(e.target.value),
-                            }),
-                          onStateChange,
-                        )
+                        void onCommand({
+                          type: "set_button_mapping",
+                          slot: "prev_single",
+                          action: Number(e.target.value),
+                        })
                       }
                     >
-                      {PREV_SINGLE_OPTS.map((o) => (
+                      {catalog.button_options.prev_single.map((o) => (
                         <option key={o.id} value={o.id}>
                           1× {o.label}
                         </option>
@@ -781,17 +536,14 @@ export function AdvancedSettings({
                       disabled={!canControl || busy}
                       value={state.prev_double_action ?? 2}
                       onChange={(e) =>
-                        runCmd(
-                          () =>
-                            invoke<DeviceState>("set_button_mapping", {
-                              slot: "prev_double",
-                              action: Number(e.target.value),
-                            }),
-                          onStateChange,
-                        )
+                        void onCommand({
+                          type: "set_button_mapping",
+                          slot: "prev_double",
+                          action: Number(e.target.value),
+                        })
                       }
                     >
-                      {PREV_DOUBLE_OPTS.map((o) => (
+                      {catalog.button_options.prev_double.map((o) => (
                         <option key={o.id} value={o.id}>
                           2× {o.label}
                         </option>
@@ -808,17 +560,14 @@ export function AdvancedSettings({
                       disabled={!canControl || busy}
                       value={state.next_single_action ?? 1}
                       onChange={(e) =>
-                        runCmd(
-                          () =>
-                            invoke<DeviceState>("set_button_mapping", {
-                              slot: "next_single",
-                              action: Number(e.target.value),
-                            }),
-                          onStateChange,
-                        )
+                        void onCommand({
+                          type: "set_button_mapping",
+                          slot: "next_single",
+                          action: Number(e.target.value),
+                        })
                       }
                     >
-                      {NEXT_OPTS.map((o) => (
+                      {catalog.button_options.next.map((o) => (
                         <option key={o.id} value={o.id}>
                           1× {o.label}
                         </option>
@@ -829,17 +578,14 @@ export function AdvancedSettings({
                       disabled={!canControl || busy}
                       value={state.next_double_action ?? 2}
                       onChange={(e) =>
-                        runCmd(
-                          () =>
-                            invoke<DeviceState>("set_button_mapping", {
-                              slot: "next_double",
-                              action: Number(e.target.value),
-                            }),
-                          onStateChange,
-                        )
+                        void onCommand({
+                          type: "set_button_mapping",
+                          slot: "next_double",
+                          action: Number(e.target.value),
+                        })
                       }
                     >
-                      {NEXT_OPTS.map((o) => (
+                      {catalog.button_options.next.map((o) => (
                         <option key={o.id} value={o.id}>
                           2× {o.label}
                         </option>
@@ -855,17 +601,14 @@ export function AdvancedSettings({
                     disabled={!canControl || busy}
                     value={state.wheel_double_action ?? 0}
                     onChange={(e) =>
-                      runCmd(
-                        () =>
-                          invoke<DeviceState>("set_button_mapping", {
-                            slot: "wheel_double",
-                            action: Number(e.target.value),
-                          }),
-                        onStateChange,
-                      )
+                      void onCommand({
+                        type: "set_button_mapping",
+                        slot: "wheel_double",
+                        action: Number(e.target.value),
+                      })
                     }
                   >
-                    {WHEEL_DOUBLE_OPTS.map((o) => (
+                    {catalog.button_options.wheel_double.map((o) => (
                       <option key={o.id} value={o.id}>
                         {o.label}
                       </option>
@@ -878,7 +621,7 @@ export function AdvancedSettings({
         </article>
       )}
 
-      {showDangerZone && (
+      {sections.danger_zone && (
         <details className="card danger-card">
           <summary className="devices-summary">
             <span className="danger-title">Danger Zone</span>

@@ -1,22 +1,74 @@
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use dacpilot_protocol::device::{DeviceState, GainLevel, PeqBand, TransportKind, UacMode};
-use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry};
+use dacpilot_protocol::codec::{
+    apply_usb_event, usb_encode_command, usb_full_state_status_plan, usb_live_status_plan,
+    usb_peq_detail_plan, PostWriteSync, ProtocolError,
+};
+use dacpilot_protocol::command::{CommandOutcome, DeviceCommand, SyncedPeq};
+use dacpilot_protocol::device::{DeviceState, TransportKind, UsbAudioFormat};
+use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry, ProtocolFamily};
 use dacpilot_protocol::fiio_usb_hid::{
-    decode_input_report, encode_get, encode_save_to_dac, encode_set, encode_set_band,
-    encode_set_eq_preset, encode_set_master_gain, hid_cmd, UsbHidEvent, BTR17_HID_REPORT_ID,
+    decode_input_report, encode_get, hid_cmd, UsbHidEvent, BTR17_HID_REPORT_ID,
     BTR17_HID_REPORT_LEN,
 };
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 
-use crate::os_audio::query_usb_audio_format;
+use crate::os_audio::query_usb_audio_format_for_driver;
 use crate::trace::protocol_tracer;
 use crate::TransportError;
 
+/// Internal Raw Link seam isolating USB HID report I/O from protocol execution.
+pub trait UsbRawLink: Send + Sync {
+    fn write_report(&self, report: &[u8]) -> Result<(), TransportError>;
+    fn read_report_timeout(&self, buf: &mut [u8], timeout_ms: i32)
+        -> Result<usize, TransportError>;
+    fn is_present(&self) -> bool;
+}
+
+struct HidapiRawLink {
+    device: Mutex<HidDevice>,
+}
+
+impl UsbRawLink for HidapiRawLink {
+    fn write_report(&self, report: &[u8]) -> Result<(), TransportError> {
+        let dev = self
+            .device
+            .lock()
+            .map_err(|_| TransportError::Usb("HID device mutex poisoned".into()))?;
+        dev.write(report)
+            .map(|_| ())
+            .map_err(|e| TransportError::Usb(e.to_string()))
+    }
+
+    fn read_report_timeout(
+        &self,
+        buf: &mut [u8],
+        timeout_ms: i32,
+    ) -> Result<usize, TransportError> {
+        let dev = self
+            .device
+            .lock()
+            .map_err(|_| TransportError::Usb("HID device mutex poisoned".into()))?;
+        dev.read_timeout(buf, timeout_ms)
+            .map_err(|e| TransportError::Usb(e.to_string()))
+    }
+
+    fn is_present(&self) -> bool {
+        UsbBtr17Transport::is_present()
+    }
+}
+
+type AudioFormatReader = Box<dyn Fn(&dyn DeviceDriver) -> Option<UsbAudioFormat> + Send + Sync>;
+
 pub struct UsbBtr17Transport {
     driver: &'static dyn DeviceDriver,
-    device: Mutex<HidDevice>,
+    link: Box<dyn UsbRawLink>,
+    io_lock: Mutex<()>,
+    audio_reader: AudioFormatReader,
+    detected_band_count: AtomicU8,
+    enable_pacing: bool,
 }
 
 pub type UsbHidTransport = UsbBtr17Transport;
@@ -32,12 +84,44 @@ fn match_usb_driver(info: &DeviceInfo) -> Option<&'static dyn DeviceDriver> {
 }
 
 impl UsbBtr17Transport {
+    pub fn from_raw_link(
+        driver: &'static dyn DeviceDriver,
+        link: Box<dyn UsbRawLink>,
+        audio_reader: AudioFormatReader,
+        enable_pacing: bool,
+    ) -> Self {
+        let initial_bands = driver
+            .capabilities(TransportKind::UsbHid)
+            .peq_bands
+            .max(1);
+        Self {
+            driver,
+            link,
+            io_lock: Mutex::new(()),
+            audio_reader,
+            detected_band_count: AtomicU8::new(initial_bands),
+            enable_pacing,
+        }
+    }
+
     pub fn driver(&self) -> &'static dyn DeviceDriver {
         self.driver
     }
 
     pub fn capabilities(&self) -> DeviceCapabilities {
         self.driver.capabilities(TransportKind::UsbHid)
+    }
+
+    fn protocol(&self) -> Result<ProtocolFamily, TransportError> {
+        self.driver
+            .usb_protocol()
+            .ok_or(TransportError::UnsupportedOnTransport(TransportKind::UsbHid))
+    }
+
+    fn pace(&self, ms: u64) {
+        if self.enable_pacing && ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
 
     pub fn connect() -> Result<Self, TransportError> {
@@ -47,13 +131,24 @@ impl UsbBtr17Transport {
             .find_map(|info| match_usb_driver(info).map(|drv| (info, drv)))
             .ok_or(TransportError::NotFound("Supported USB HID DAC"))?;
 
+        // Fail fast before opening/writing if the driver's USB protocol is not implemented.
+        let protocol = driver
+            .usb_protocol()
+            .ok_or(TransportError::UnsupportedOnTransport(TransportKind::UsbHid))?;
+        let caps = driver.capabilities(TransportKind::UsbHid);
+        usb_full_state_status_plan(protocol, &caps)?;
+
         let device = target
             .open_device(&api)
             .map_err(|e| TransportError::Usb(e.to_string()))?;
-        Ok(Self {
+        Ok(Self::from_raw_link(
             driver,
-            device: Mutex::new(device),
-        })
+            Box::new(HidapiRawLink {
+                device: Mutex::new(device),
+            }),
+            Box::new(query_usb_audio_format_for_driver),
+            true,
+        ))
     }
 
     pub fn is_present() -> bool {
@@ -62,18 +157,23 @@ impl UsbBtr17Transport {
             .unwrap_or(false)
     }
 
+    pub fn is_link_present(&self) -> bool {
+        self.link.is_present()
+    }
+
     pub fn exchange(
         &self,
         report: &[u8; BTR17_HID_REPORT_LEN],
         timeout_ms: u64,
     ) -> Result<Option<UsbHidEvent>, TransportError> {
-        let dev = self
-            .device
+        let _guard = self
+            .io_lock
             .lock()
-            .map_err(|_| TransportError::Usb("HID device mutex poisoned".into()))?;
+            .map_err(|_| TransportError::Usb("USB HID I/O lock poisoned".into()))?;
         let mut buf = [0u8; 64];
+
         // Drain stale queued reports
-        while dev.read_timeout(&mut buf, 5).unwrap_or(0) > 0 {}
+        while self.link.read_report_timeout(&mut buf, 5).unwrap_or(0) > 0 {}
 
         protocol_tracer().record(
             TransportKind::UsbHid,
@@ -81,18 +181,15 @@ impl UsbBtr17Transport {
             format!("USB HID CMD 0x{:02x}", report[5]),
             report,
         );
-        dev.write(report)
-            .map_err(|e| TransportError::Usb(e.to_string()))?;
+        self.link.write_report(report)?;
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
-            let n = dev
-                .read_timeout(&mut buf, 60)
-                .map_err(|e| TransportError::Usb(e.to_string()))?;
+            let n = self.link.read_report_timeout(&mut buf, 60)?;
             if n == 0 {
                 continue;
             }
-            // Skip all-zero dummy/ack reports (07 00 00 ...)
+            // Skip all-zero dummy/ack reports (`07 00 00 ...`)
             if buf[0] == BTR17_HID_REPORT_ID && buf[1..n].iter().all(|&b| b == 0) {
                 continue;
             }
@@ -109,8 +206,45 @@ impl UsbBtr17Transport {
         Ok(None)
     }
 
+    fn read_peq_details_into(&self, st: &mut DeviceState, band_count: u8) {
+        st.peq_bands.clear();
+        for step in usb_peq_detail_plan(band_count) {
+            if let Ok(Some(ev)) = self.exchange(&step.report, step.timeout_ms) {
+                apply_usb_event(st, ev);
+            }
+        }
+    }
+
+    fn reload_usb_peq(&self, caps: &DeviceCapabilities) -> Result<SyncedPeq, TransportError> {
+        let mut tmp = DeviceState {
+            transport: Some(TransportKind::UsbHid),
+            ..Default::default()
+        };
+        if let Some(ev @ UsbHidEvent::EqPreset(preset)) =
+            self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
+        {
+            apply_usb_event(&mut tmp, ev);
+            if preset != 0 {
+                let count = self
+                    .detected_band_count
+                    .load(Ordering::Relaxed)
+                    .max(caps.peq_bands.max(1));
+                self.read_peq_details_into(&mut tmp, count);
+            }
+        }
+        Ok(SyncedPeq {
+            eq_enabled: tmp.eq_enabled,
+            eq_preset: tmp.eq_preset,
+            master_gain_db: tmp.master_gain_db,
+            peq_bands: Some(tmp.peq_bands),
+        })
+    }
+
     pub fn read_full_state(&self) -> Result<DeviceState, TransportError> {
+        let protocol = self.protocol()?;
         let caps = self.capabilities();
+        let status_steps = usb_full_state_status_plan(protocol, &caps)?;
+
         let mut st = DeviceState {
             connected: true,
             stale: false,
@@ -118,225 +252,274 @@ impl UsbBtr17Transport {
             capabilities: Some(caps.clone()),
             transport: Some(TransportKind::UsbHid),
             model: self.driver.model_name().into(),
-            usb_audio_format: query_usb_audio_format(self.driver.usb_audio_hints()),
+            usb_audio_format: (self.audio_reader)(self.driver),
             ..Default::default()
         };
 
-        // Extended status queries only for pure USB dongles that support them (KA17/KA15/QX13).
-        // Skipped on BTR17 where non-PEQ commands return zero stubs.
-        if caps.has_gain {
-            if let Ok(Some(UsbHidEvent::Gain(g))) =
-                self.exchange(&encode_get(hid_cmd::GAIN, &[]), 200)
-            {
-                st.gain = GainLevel::try_from(g).ok();
-            }
-        }
-        if caps.has_dac_filter {
-            if let Ok(Some(UsbHidEvent::DacFilter(f))) =
-                self.exchange(&encode_get(hid_cmd::DAC_FILTER, &[]), 200)
-            {
-                st.dac_filter = Some(f);
-            }
-        }
-        if caps.has_volume {
-            if let Ok(Some(UsbHidEvent::Volume(v))) =
-                self.exchange(&encode_get(hid_cmd::VOLUME, &[]), 200)
-            {
-                st.volume = Some(v);
-            }
-        }
-        if caps.has_display {
-            if let Ok(Some(UsbHidEvent::Brightness(b))) =
-                self.exchange(&encode_get(hid_cmd::BRIGHTNESS, &[]), 200)
-            {
-                st.brightness = Some(b.clamp(1, 5));
-            }
-        }
-        if caps.has_channel_balance {
-            if let Ok(Some(UsbHidEvent::ChannelBalance(bal))) =
-                self.exchange(&encode_get(hid_cmd::CHANNEL_BALANCE, &[]), 200)
-            {
-                st.channel_balance_db = Some(bal.clamp(-12, 12));
-            }
-        }
-        if caps.has_uac_mode {
-            if let Ok(Some(UsbHidEvent::UacMode(m))) =
-                self.exchange(&encode_get(hid_cmd::UAC_MODE, &[]), 200)
-            {
-                st.uac_mode = UacMode::try_from(m).ok();
+        for step in &status_steps {
+            if let Ok(Some(ev)) = self.exchange(&step.report, step.timeout_ms) {
+                apply_usb_event(&mut st, ev);
             }
         }
 
         if caps.has_peq {
-            let mut band_count: u8 = caps.peq_bands.max(1);
+            let mut band_count = caps.peq_bands.max(1);
             if let Some(UsbHidEvent::BandCount(cnt)) =
                 self.exchange(&encode_get(hid_cmd::BAND_COUNT, &[]), 300)?
             {
                 if (1..=16).contains(&cnt) {
                     band_count = cnt;
+                    self.detected_band_count.store(cnt, Ordering::Relaxed);
                 }
             }
 
-            if let Some(UsbHidEvent::EqPreset(preset)) =
+            if let Some(ev @ UsbHidEvent::EqPreset(preset)) =
                 self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
             {
-                st.eq_preset = Some(preset);
-                st.eq_enabled = Some(preset != 0 && preset != 240);
-            }
-
-            // Per BTR17 USB HID quirk: when UAC PEQ is OFF (preset == 0), CMD 21 & CMD 23 return no reply.
-            if st.eq_preset != Some(0) {
-                if let Ok(Some(UsbHidEvent::MasterGainDb(mg))) =
-                    self.exchange(&encode_get(hid_cmd::MASTER_GAIN, &[]), 250)
-                {
-                    st.master_gain_db = Some(mg);
-                }
-
-                for idx in 0..band_count {
-                    if let Ok(Some(UsbHidEvent::Band(b))) =
-                        self.exchange(&encode_get(hid_cmd::PEQ_BAND, &[idx]), 200)
-                    {
-                        st.peq_bands.push(b);
-                    }
+                apply_usb_event(&mut st, ev);
+                // BTR17 USB HID quirk: when preset == 0 (OFF), CMD 21 & CMD 23 send no reply.
+                if preset != 0 {
+                    self.read_peq_details_into(&mut st, band_count);
                 }
             }
         }
 
+        st.sync_derived();
         Ok(st)
     }
 
     /// Lightweight live poll for USB mode: checks HID liveness, OS audio format,
     /// active UAC PEQ preset, and dongle-specific live fields when supported.
     pub fn read_live_telemetry(&self, st: &mut DeviceState) -> Result<(), TransportError> {
-        if !Self::is_present() {
+        if !self.link.is_present() {
             return Err(TransportError::Usb("USB HID DAC detached".into()));
         }
+        let protocol = self.protocol()?;
         let caps = self.capabilities();
+        let live_steps = usb_live_status_plan(protocol, &caps)?;
 
-        if caps.has_volume {
-            if let Ok(Some(UsbHidEvent::Volume(v))) =
-                self.exchange(&encode_get(hid_cmd::VOLUME, &[]), 180)
-            {
-                st.volume = Some(v);
-            }
-        }
-        if caps.has_gain {
-            if let Ok(Some(UsbHidEvent::Gain(g))) =
-                self.exchange(&encode_get(hid_cmd::GAIN, &[]), 180)
-            {
-                st.gain = GainLevel::try_from(g).ok();
+        for step in &live_steps {
+            if let Ok(Some(ev)) = self.exchange(&step.report, step.timeout_ms) {
+                apply_usb_event(st, ev);
             }
         }
 
         if caps.has_peq {
             let prev_preset = st.eq_preset;
-            if let Some(UsbHidEvent::EqPreset(preset)) =
+            if let Some(ev @ UsbHidEvent::EqPreset(preset)) =
                 self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 250)?
             {
-                st.eq_preset = Some(preset);
-                st.eq_enabled = Some(preset != 0 && preset != 240);
-                if prev_preset != Some(preset) {
-                    if preset == 0 {
-                        st.master_gain_db = None;
-                        st.peq_bands.clear();
-                    } else {
-                        if let Ok(Some(UsbHidEvent::MasterGainDb(mg))) =
-                            self.exchange(&encode_get(hid_cmd::MASTER_GAIN, &[]), 250)
-                        {
-                            st.master_gain_db = Some(mg);
-                        }
-                        st.peq_bands.clear();
-                        for idx in 0..caps.peq_bands {
-                            if let Ok(Some(UsbHidEvent::Band(b))) =
-                                self.exchange(&encode_get(hid_cmd::PEQ_BAND, &[idx]), 200)
-                            {
-                                st.peq_bands.push(b);
-                            }
-                        }
-                    }
+                apply_usb_event(st, ev);
+                if prev_preset != Some(preset) && preset != 0 {
+                    let band_count = self.detected_band_count.load(Ordering::Relaxed);
+                    self.read_peq_details_into(st, band_count);
                 }
             }
         }
 
-        st.usb_audio_format = query_usb_audio_format(self.driver.usb_audio_hints());
+        st.usb_audio_format = (self.audio_reader)(self.driver);
         st.connected = true;
         st.stale = false;
+        st.sync_derived();
         Ok(())
     }
 
-    pub fn set_volume(&self, vol: u8) -> Result<(), TransportError> {
-        if !self.capabilities().has_volume {
-            return Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid));
+    /// Execute any reversible `DeviceCommand` supported over FiiO USB HID.
+    pub fn execute(&self, command: &DeviceCommand) -> Result<CommandOutcome, TransportError> {
+        let protocol = self.protocol()?;
+        let caps = self.capabilities();
+        let plan = usb_encode_command(protocol, &caps, command.clone())?;
+
+        for step in &plan.steps {
+            let _ = self.exchange(&step.report, step.timeout_ms)?;
+            self.pace(step.pacing_ms);
         }
-        let _ = self.exchange(&encode_set(hid_cmd::VOLUME, &[vol.min(120)]), 250)?;
-        Ok(())
+
+        let synced_peq = match plan.post_sync {
+            PostWriteSync::None => None,
+            PostWriteSync::ReloadPeq { delay_ms } => {
+                self.pace(delay_ms);
+                self.reload_usb_peq(&caps).ok()
+            }
+        };
+
+        Ok(CommandOutcome {
+            normalized: plan.normalized,
+            synced_peq,
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_protocol_error_maps(_e: ProtocolError) -> TransportError {
+    _e.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use dacpilot_protocol::device::PeqFilterType;
+    use dacpilot_protocol::fiio_usb_hid::encode_set_band;
+
+    use super::*;
+
+    type UsbResponder = Box<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+    type WrittenLog = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    struct FakeUsbRawLink {
+        written: WrittenLog,
+        rx_queue: Mutex<VecDeque<Vec<u8>>>,
+        responder: UsbResponder,
+        present: Arc<AtomicBool>,
     }
 
-    pub fn set_gain(&self, gain: GainLevel) -> Result<(), TransportError> {
-        if !self.capabilities().has_gain {
-            return Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid));
+    impl FakeUsbRawLink {
+        fn new(
+            responder: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync + 'static,
+        ) -> (Self, WrittenLog, Arc<AtomicBool>) {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let present = Arc::new(AtomicBool::new(true));
+            let link = Self {
+                written: Arc::clone(&written),
+                rx_queue: Mutex::new(VecDeque::new()),
+                responder: Box::new(responder),
+                present: Arc::clone(&present),
+            };
+            (link, written, present)
         }
-        let _ = self.exchange(&encode_set(hid_cmd::GAIN, &[gain as u8]), 250)?;
-        Ok(())
     }
 
-    pub fn set_dac_filter(&self, filter_id: u8) -> Result<(), TransportError> {
-        if !self.capabilities().has_dac_filter {
-            return Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid));
+    impl UsbRawLink for FakeUsbRawLink {
+        fn write_report(&self, report: &[u8]) -> Result<(), TransportError> {
+            self.written.lock().unwrap().push(report.to_vec());
+            let replies = (self.responder)(report);
+            let mut q = self.rx_queue.lock().unwrap();
+            for r in replies {
+                q.push_back(r);
+            }
+            Ok(())
         }
-        let _ = self.exchange(&encode_set(hid_cmd::DAC_FILTER, &[filter_id.min(7)]), 250)?;
-        Ok(())
-    }
 
-    pub fn set_brightness(&self, level: u8) -> Result<(), TransportError> {
-        if !self.capabilities().has_display {
-            return Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid));
+        fn read_report_timeout(
+            &self,
+            buf: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, TransportError> {
+            if let Some(pkt) = self.rx_queue.lock().unwrap().pop_front() {
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            } else {
+                Ok(0)
+            }
         }
-        let _ = self.exchange(&encode_set(hid_cmd::BRIGHTNESS, &[level.clamp(1, 5)]), 250)?;
-        Ok(())
-    }
 
-    pub fn set_channel_balance(&self, db: i8) -> Result<(), TransportError> {
-        if !self.capabilities().has_channel_balance {
-            return Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid));
+        fn is_present(&self) -> bool {
+            self.present.load(Ordering::Relaxed)
         }
-        let _ = self.exchange(
-            &encode_set(hid_cmd::CHANNEL_BALANCE, &[db.clamp(-12, 12) as u8]),
-            250,
-        )?;
-        Ok(())
     }
 
-    pub fn set_uac_mode(&self, mode: UacMode) -> Result<(), TransportError> {
-        if !self.capabilities().has_uac_mode {
-            return Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid));
-        }
-        let _ = self.exchange(&encode_set(hid_cmd::UAC_MODE, &[mode as u8]), 250)?;
-        Ok(())
+    fn usb_rsp(cmd: u8, payload: &[u8]) -> Vec<u8> {
+        encode_get(cmd, payload).to_vec()
     }
 
-    pub fn set_eq_preset(&self, preset_id: u8) -> Result<(), TransportError> {
-        let _ = self.exchange(&encode_set_eq_preset(preset_id), 250)?;
-        Ok(())
+    #[test]
+    fn usb_skips_dummy_zero_reports_and_skips_bands_when_preset_zero() {
+        let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let (link, written, _) = FakeUsbRawLink::new(|req| {
+            let cmd = req[5];
+            match cmd {
+                hid_cmd::BAND_COUNT => vec![
+                    vec![0x07, 0, 0, 0, 0, 0, 0, 0], // dummy all-zero report must be skipped
+                    usb_rsp(hid_cmd::BAND_COUNT, &[10]),
+                ],
+                hid_cmd::EQ_PRESET => vec![usb_rsp(hid_cmd::EQ_PRESET, &[0])],
+                _ => vec![],
+            }
+        });
+        let usb = UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+        let st = usb.read_full_state().unwrap();
+
+        assert_eq!(st.eq_preset, Some(0));
+        assert_eq!(st.eq_enabled, Some(false));
+        assert!(st.peq_bands.is_empty());
+        assert_eq!(st.master_gain_db, None);
+
+        // Must NOT have queried MASTER_GAIN (23) or PEQ_BAND (21) when preset == 0
+        let cmds: Vec<u8> = written.lock().unwrap().iter().map(|r| r[5]).collect();
+        assert_eq!(cmds, vec![hid_cmd::BAND_COUNT, hid_cmd::EQ_PRESET]);
     }
 
-    pub fn set_eq_enabled(&self, enabled: bool) -> Result<(), TransportError> {
-        let target = if enabled { 160 } else { 0 };
-        self.set_eq_preset(target)
+    #[test]
+    fn usb_live_telemetry_uses_detected_band_count_and_detects_detach() {
+        let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let preset_state = Arc::new(AtomicU8::new(0));
+        let preset_for_cb = Arc::clone(&preset_state);
+
+        let (link, _, present) = FakeUsbRawLink::new(move |req| {
+            let cmd = req[5];
+            match cmd {
+                hid_cmd::BAND_COUNT => vec![usb_rsp(hid_cmd::BAND_COUNT, &[3])],
+                hid_cmd::EQ_PRESET => vec![usb_rsp(
+                    hid_cmd::EQ_PRESET,
+                    &[preset_for_cb.load(Ordering::Relaxed)],
+                )],
+                hid_cmd::MASTER_GAIN => vec![usb_rsp(hid_cmd::MASTER_GAIN, &(-15i16).to_be_bytes())],
+                hid_cmd::PEQ_BAND => {
+                    let idx = req[7];
+                    let band = dacpilot_protocol::PeqBand {
+                        index: idx,
+                        freq_hz: 100 * (idx as u16 + 1),
+                        gain_db: 1.5,
+                        q: 1.0,
+                        filter_type: PeqFilterType::Pk,
+                    };
+                    vec![encode_set_band(&band).to_vec()]
+                }
+                _ => vec![],
+            }
+        });
+        let usb = UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+
+        // Initial full state detects 3 bands, preset 0 -> OFF
+        let mut st = usb.read_full_state().unwrap();
+        assert_eq!(st.eq_preset, Some(0));
+
+        // Hardware preset switches to USER1 (160) -> live poll fetches exact detected 3 bands
+        preset_state.store(160, Ordering::Relaxed);
+        usb.read_live_telemetry(&mut st).unwrap();
+        assert_eq!(st.eq_preset, Some(160));
+        assert_eq!(st.eq_enabled, Some(true));
+        assert_eq!(st.master_gain_db, Some(-1.5));
+        assert_eq!(st.peq_bands.len(), 3);
+
+        // Detach returns error
+        present.store(false, Ordering::Relaxed);
+        assert!(usb.read_live_telemetry(&mut st).is_err());
     }
 
-    pub fn set_band(&self, band: &PeqBand) -> Result<(), TransportError> {
-        let _ = self.exchange(&encode_set_band(band), 250)?;
-        Ok(())
-    }
+    #[test]
+    fn usb_qudelix_fails_fast_and_btr17_rejects_unsupported_usb_volume() {
+        let q5k = DriverRegistry::global().by_id("qudelix-5k").unwrap();
+        let (qlink, qwritten, _) = FakeUsbRawLink::new(|_| vec![]);
+        let qusb =
+            UsbBtr17Transport::from_raw_link(q5k, Box::new(qlink), Box::new(|_| None), false);
+        assert!(matches!(
+            qusb.read_full_state(),
+            Err(TransportError::Protocol(ProtocolError::UnsupportedProtocol(
+                ProtocolFamily::Qudelix
+            )))
+        ));
+        assert!(qwritten.lock().unwrap().is_empty());
 
-    pub fn set_master_gain(&self, gain_db: f32) -> Result<(), TransportError> {
-        let _ = self.exchange(&encode_set_master_gain(gain_db), 250)?;
-        Ok(())
-    }
-
-    pub fn save_to_dac(&self) -> Result<(), TransportError> {
-        let _ = self.exchange(&encode_save_to_dac(), 300)?;
-        Ok(())
+        let btr17 = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let (blink, bwritten, _) = FakeUsbRawLink::new(|_| vec![]);
+        let busb =
+            UsbBtr17Transport::from_raw_link(btr17, Box::new(blink), Box::new(|_| None), false);
+        assert!(busb.execute(&DeviceCommand::SetVolume { value: 30 }).is_err());
+        assert!(bwritten.lock().unwrap().is_empty());
     }
 }

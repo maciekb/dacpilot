@@ -4,6 +4,44 @@ export type VolumeSteps = "steps60" | "steps120";
 export type UacMode = "uac1" | "uac2";
 export type ScreenRotation = "deg0" | "deg90" | "deg180" | "deg270";
 export type PeqFilterType = "pk" | "lsc" | "hsc";
+export type ButtonSlot =
+  | "prev_single"
+  | "prev_double"
+  | "next_single"
+  | "next_double"
+  | "wheel_double";
+export type DangerAction = "power_off" | "clear_pairing" | "factory_reset";
+
+export type DeviceCommand =
+  | { type: "set_volume"; value: number }
+  | { type: "set_volume_limit"; limit: number }
+  | { type: "set_call_volume"; value: number }
+  | { type: "set_tip_volume"; value: number }
+  | { type: "set_channel_balance"; db: number }
+  | { type: "set_volume_steps"; steps: VolumeSteps }
+  | { type: "set_gain"; gain: GainLevel }
+  | { type: "set_dac_filter"; id: number }
+  | { type: "set_distortion_comp"; h2: number; h3: number }
+  | { type: "set_eq_enabled"; enabled: boolean }
+  | { type: "set_eq_preset"; id: number }
+  | { type: "set_peq_band"; band: PeqBand }
+  | { type: "set_master_gain"; gain_db: number }
+  | { type: "apply_peq_bands"; master_gain_db: number; bands: PeqBand[] }
+  | { type: "reset_eq" }
+  | { type: "save_usb_peq" }
+  | { type: "set_brightness"; level: number }
+  | { type: "set_screen_timeout"; seconds: number }
+  | { type: "set_wake_screen_power_only"; power_only: boolean }
+  | { type: "set_screen_rotation"; rotation: ScreenRotation }
+  | { type: "set_charge_protection"; enabled: boolean }
+  | { type: "set_car_mode"; enabled: boolean }
+  | { type: "set_uac_mode"; mode: UacMode }
+  | { type: "set_bt_multipoint"; enabled: boolean }
+  | { type: "set_bt_codecs_mask"; mask: number }
+  | { type: "set_idle_power_off"; minutes: number }
+  | { type: "set_lockscreen_buttons"; enabled: boolean }
+  | { type: "set_button_mapping"; slot: ButtonSlot; action: number }
+  | { type: "set_device_name"; name: string };
 export type ProtocolFamily =
   | "fiio_gaia_v3_4"
   | "fiio_gaia_v3_1"
@@ -83,6 +121,37 @@ export interface UsbAudioFormat {
   channels: number | null;
 }
 
+export interface DeviceSections {
+  overview_audio: boolean;
+  quick_device_strip: boolean;
+  peq_tab: boolean;
+  device_tab: boolean;
+  display_power_card: boolean;
+  audio_card: boolean;
+  bt_buttons_card: boolean;
+  danger_zone: boolean;
+}
+
+export interface DeviceDisplay {
+  codec_label: string;
+  usb_stream_label: string;
+  active_eq_preset_label: string | null;
+  dac_filter_name: string | null;
+  sections: DeviceSections;
+}
+
+export interface ButtonOption {
+  id: number;
+  label: string;
+}
+
+export interface ButtonMappingCatalog {
+  prev_single: ButtonOption[];
+  prev_double: ButtonOption[];
+  next: ButtonOption[];
+  wheel_double: ButtonOption[];
+}
+
 export interface DeviceState {
   connected: boolean;
   stale: boolean;
@@ -126,6 +195,7 @@ export interface DeviceState {
   wheel_double_action: number | null;
   bt_codecs_mask: number | null;
   bt_codecs_supported_mask: number | null;
+  display: DeviceDisplay;
 }
 
 export interface NowPlayingInfo {
@@ -179,12 +249,41 @@ export interface AppSettings {
   protocol_inspector_enabled: boolean;
 }
 
-export interface StaticCatalog {
+export interface DeviceCatalog {
+  driver_id: string;
   dac_filters: { id: number; name: string }[];
   eq_presets: { id: number; label: string; custom: boolean }[];
   bt_codec_bits: { bit: number; label: string }[];
+  button_options: ButtonMappingCatalog;
+  default_flat_bands: PeqBand[];
   supported_devices: SupportedDeviceInfo[];
 }
+
+export const EMPTY_CATALOG: DeviceCatalog = {
+  driver_id: "fiio-btr17",
+  dac_filters: [],
+  eq_presets: [],
+  bt_codec_bits: [],
+  button_options: {
+    prev_single: [],
+    prev_double: [],
+    next: [],
+    wheel_double: [],
+  },
+  default_flat_bands: [],
+  supported_devices: [],
+};
+
+export const DEFAULT_SECTIONS: DeviceSections = {
+  overview_audio: true,
+  quick_device_strip: false,
+  peq_tab: true,
+  device_tab: true,
+  display_power_card: true,
+  audio_card: true,
+  bt_buttons_card: true,
+  danger_zone: true,
+};
 
 export const EMPTY_STATE: DeviceState = {
   connected: false,
@@ -229,6 +328,13 @@ export const EMPTY_STATE: DeviceState = {
   wheel_double_action: null,
   bt_codecs_mask: null,
   bt_codecs_supported_mask: null,
+  display: {
+    codec_label: "—",
+    usb_stream_label: "USB Audio",
+    active_eq_preset_label: null,
+    dac_filter_name: null,
+    sections: DEFAULT_SECTIONS,
+  },
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -245,14 +351,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   protocol_inspector_enabled: false,
 };
 
-export const BTR17_DEFAULT_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
-
-export function makeFlatBands(): PeqBand[] {
-  return BTR17_DEFAULT_FREQS.map((freq_hz, index) => ({
-    index,
-    freq_hz,
-    gain_db: 0,
-    q: 0.71,
-    filter_type: "pk",
-  }));
+export function flatBandsFromCatalog(catalog: DeviceCatalog): PeqBand[] {
+  return catalog.default_flat_bands.map((b) => ({ ...b }));
 }

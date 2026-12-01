@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 
+import { downloadTextFile, type DacClient } from "./dacClient";
 import { ToggleSwitch } from "./ToggleSwitch";
 import type { DfuReport, TraceEntry } from "./types";
 
 interface DiagnosticsPanelProps {
+  client: DacClient;
   inspectorEnabled: boolean;
   onToggleInspector: (enabled: boolean) => void;
   busy: boolean;
@@ -21,17 +21,8 @@ function formatTime(ms: number): string {
   return `${hh}:${mm}:${ss}.${mmm}`;
 }
 
-function downloadLog(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
 export function DiagnosticsPanel({
+  client,
   inspectorEnabled,
   onToggleInspector,
   busy,
@@ -45,29 +36,39 @@ export function DiagnosticsPanel({
 
   useEffect(() => {
     if (!inspectorEnabled) return;
-    invoke<TraceEntry[]>("get_protocol_trace")
-      .then(setEntries)
+    let active = true;
+    client
+      .getProtocolTrace()
+      .then((list) => active && setEntries(list))
       .catch(() => {});
 
     let unlisten: (() => void) | undefined;
-    listen<TraceEntry>("protocol-trace", (ev) => {
-      setEntries((prev) => {
-        const next = [...prev, ev.payload];
-        return next.length > 250 ? next.slice(next.length - 250) : next;
+    client
+      .onProtocolTrace((entry) => {
+        if (!active) return;
+        setEntries((prev) => {
+          const next = [...prev, entry];
+          return next.length > 250 ? next.slice(next.length - 250) : next;
+        });
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
-    }).then((fn) => {
-      unlisten = fn;
-    });
 
     return () => {
+      active = false;
       unlisten?.();
     };
-  }, [inspectorEnabled]);
+  }, [client, inspectorEnabled]);
 
   async function handleExportTrace() {
     try {
-      const log = await invoke<string>("export_protocol_trace");
-      downloadLog("dacpilot-protocol-trace.log", log);
+      const log = await client.exportProtocolTrace();
+      downloadTextFile("dacpilot-protocol-trace.log", log);
     } catch (e) {
       onError(String(e));
     }
@@ -75,7 +76,7 @@ export function DiagnosticsPanel({
 
   async function handleClearTrace() {
     try {
-      await invoke("clear_protocol_trace");
+      await client.clearProtocolTrace();
       setEntries([]);
     } catch (e) {
       onError(String(e));
@@ -91,7 +92,7 @@ export function DiagnosticsPanel({
     try {
       const buf = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buf));
-      const report = await invoke<DfuReport>("inspect_dfu_bytes", { bytes });
+      const report = await client.inspectDfuBytes(bytes);
       setDfuFileName(file.name);
       setDfuReport(report);
     } catch (err) {

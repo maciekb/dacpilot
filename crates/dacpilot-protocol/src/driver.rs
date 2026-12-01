@@ -3,9 +3,13 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::{DacFilterInfo, EqPresetInfo, TransportKind, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS};
+use crate::device::{
+    BtCodecBitInfo, DacFilterInfo, EqPresetInfo, PeqBand, TransportKind, BTR17_BT_CODEC_BITS,
+    BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
+};
 use crate::fiio_gaia_v3::{BTR17_BROADCAST_CODE, FIIO_BLE_COMPANY_ID, GAIA_BLE_SERVICE_UUID};
 use crate::fiio_usb_hid::{BTR17_HID_INTERFACE, BTR17_USB_PID, FIIO_USB_VID};
+use crate::peq::default_flat_bands_for_count;
 
 pub const QUDELIX_USB_VID: u16 = 0x0A12;
 pub const QUDELIX_5K_USB_PID: u16 = 0x4007;
@@ -59,20 +63,99 @@ pub struct DeviceCapabilities {
     pub has_danger_zone: bool,
 }
 
+/// Precomputed UI section visibility derived from `DeviceCapabilities`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSections {
+    pub overview_audio: bool,
+    pub quick_device_strip: bool,
+    pub peq_tab: bool,
+    pub device_tab: bool,
+    pub display_power_card: bool,
+    pub audio_card: bool,
+    pub bt_buttons_card: bool,
+    pub danger_zone: bool,
+}
+
 impl Default for DeviceCapabilities {
     fn default() -> Self {
-        Self::btr17_ble()
+        Self::none()
     }
 }
 
 impl DeviceCapabilities {
+    /// Empty baseline with every capability disabled.
+    pub fn none() -> Self {
+        Self {
+            supports_ble: false,
+            supports_usb_hid: false,
+            has_battery: false,
+            has_bluetooth_codec: false,
+            has_usb_audio_stream: false,
+            has_volume: false,
+            volume_scales: vec![],
+            has_volume_limit: false,
+            has_call_tip_volume: false,
+            has_channel_balance: false,
+            has_gain: false,
+            has_dac_filter: false,
+            has_distortion_comp: false,
+            has_eq_switch: false,
+            has_peq: false,
+            peq_bands: 0,
+            peq_needs_save_to_dac: false,
+            has_display: false,
+            has_screen_rotation: false,
+            has_charge_protection: false,
+            has_car_mode: false,
+            has_uac_mode: false,
+            has_bt_multipoint: false,
+            has_bt_codec_mask: false,
+            has_button_mapping: false,
+            has_device_rename: false,
+            has_idle_power_off: false,
+            has_danger_zone: false,
+        }
+    }
+
+    /// Derive UI section visibility once from active capabilities.
+    pub fn sections(&self) -> DeviceSections {
+        let display_power_card = self.has_display
+            || self.has_screen_rotation
+            || self.has_charge_protection
+            || self.has_idle_power_off
+            || self.has_car_mode;
+        let audio_card = self.volume_scales.len() > 1
+            || self.has_channel_balance
+            || self.has_volume_limit
+            || self.has_call_tip_volume
+            || self.has_distortion_comp;
+        let bt_buttons_card = self.has_device_rename
+            || self.has_bt_codec_mask
+            || self.has_bt_multipoint
+            || self.has_uac_mode
+            || self.has_button_mapping;
+        let danger_zone = self.has_danger_zone;
+        DeviceSections {
+            overview_audio: self.has_volume
+                || self.has_gain
+                || self.has_dac_filter
+                || self.has_eq_switch,
+            quick_device_strip: self.has_display || self.has_charge_protection,
+            peq_tab: self.has_peq,
+            device_tab: display_power_card || audio_card || bt_buttons_card || danger_zone,
+            display_power_card,
+            audio_card,
+            bt_buttons_card,
+            danger_zone,
+        }
+    }
+
     pub fn btr17_ble() -> Self {
         Self {
             supports_ble: true,
             supports_usb_hid: true,
             has_battery: true,
             has_bluetooth_codec: true,
-            has_usb_audio_stream: false,
             has_volume: true,
             volume_scales: vec![60, 120],
             has_volume_limit: true,
@@ -84,7 +167,6 @@ impl DeviceCapabilities {
             has_eq_switch: true,
             has_peq: true,
             peq_bands: 10,
-            peq_needs_save_to_dac: false,
             has_display: true,
             has_screen_rotation: true,
             has_charge_protection: true,
@@ -96,6 +178,7 @@ impl DeviceCapabilities {
             has_device_rename: true,
             has_idle_power_off: true,
             has_danger_zone: true,
+            ..Self::none()
         }
     }
 
@@ -104,100 +187,46 @@ impl DeviceCapabilities {
         Self {
             supports_ble: true,
             supports_usb_hid: true,
-            has_battery: false,
-            has_bluetooth_codec: false,
             has_usb_audio_stream: true,
-            has_volume: false,
-            volume_scales: vec![],
-            has_volume_limit: false,
-            has_call_tip_volume: false,
-            has_channel_balance: false,
-            has_gain: false,
-            has_dac_filter: false,
-            has_distortion_comp: false,
-            has_eq_switch: false,
             has_peq: true,
             peq_bands: 10,
             peq_needs_save_to_dac: true,
-            has_display: false,
-            has_screen_rotation: false,
-            has_charge_protection: false,
-            has_car_mode: false,
-            has_uac_mode: false,
-            has_bt_multipoint: false,
-            has_bt_codec_mask: false,
-            has_button_mapping: false,
-            has_device_rename: false,
-            has_idle_power_off: false,
-            has_danger_zone: false,
+            ..Self::none()
         }
     }
 
     /// Full-featured USB-only FiiO dongles (KA17, KA15, QX13): volume, gain, filter, display & PEQ over HID.
     pub fn usb_dongle_full(peq_bands: u8, has_display: bool) -> Self {
         Self {
-            supports_ble: false,
             supports_usb_hid: true,
-            has_battery: false,
-            has_bluetooth_codec: false,
             has_usb_audio_stream: true,
             has_volume: true,
             volume_scales: vec![60, 120],
-            has_volume_limit: false,
-            has_call_tip_volume: false,
             has_channel_balance: true,
             has_gain: true,
             has_dac_filter: true,
-            has_distortion_comp: false,
             has_eq_switch: true,
             has_peq: true,
             peq_bands,
             peq_needs_save_to_dac: true,
             has_display,
-            has_screen_rotation: false,
-            has_charge_protection: false,
-            has_car_mode: false,
             has_uac_mode: true,
-            has_bt_multipoint: false,
-            has_bt_codec_mask: false,
-            has_button_mapping: false,
-            has_device_rename: false,
-            has_idle_power_off: false,
-            has_danger_zone: false,
+            ..Self::none()
         }
     }
 
     /// Compact USB dongle (JA11): USB Audio stream + 5-band PEQ.
     pub fn usb_dongle_compact(peq_bands: u8) -> Self {
         Self {
-            supports_ble: false,
             supports_usb_hid: true,
-            has_battery: false,
-            has_bluetooth_codec: false,
             has_usb_audio_stream: true,
             has_volume: true,
             volume_scales: vec![60],
-            has_volume_limit: false,
-            has_call_tip_volume: false,
-            has_channel_balance: false,
-            has_gain: false,
-            has_dac_filter: false,
-            has_distortion_comp: false,
             has_eq_switch: true,
             has_peq: true,
             peq_bands,
             peq_needs_save_to_dac: true,
-            has_display: false,
-            has_screen_rotation: false,
-            has_charge_protection: false,
-            has_car_mode: false,
-            has_uac_mode: false,
-            has_bt_multipoint: false,
-            has_bt_codec_mask: false,
-            has_button_mapping: false,
-            has_device_rename: false,
-            has_idle_power_off: false,
-            has_danger_zone: false,
+            ..Self::none()
         }
     }
 
@@ -205,33 +234,22 @@ impl DeviceCapabilities {
     pub fn portable_bt_v3_1(has_display: bool, has_battery: bool) -> Self {
         Self {
             supports_ble: true,
-            supports_usb_hid: false,
             has_battery,
             has_bluetooth_codec: true,
-            has_usb_audio_stream: false,
             has_volume: true,
             volume_scales: vec![60],
-            has_volume_limit: false,
-            has_call_tip_volume: false,
-            has_channel_balance: false,
             has_gain: true,
             has_dac_filter: true,
-            has_distortion_comp: false,
             has_eq_switch: true,
             has_peq: true,
             peq_bands: 10,
-            peq_needs_save_to_dac: false,
             has_display,
             has_screen_rotation: has_display,
             has_charge_protection: has_battery,
             has_car_mode: has_battery,
             has_uac_mode: true,
             has_bt_multipoint: true,
-            has_bt_codec_mask: false,
-            has_button_mapping: false,
-            has_device_rename: false,
-            has_idle_power_off: false,
-            has_danger_zone: false,
+            ..Self::none()
         }
     }
 
@@ -239,33 +257,14 @@ impl DeviceCapabilities {
     pub fn bt_transmitter_v3_4() -> Self {
         Self {
             supports_ble: true,
-            supports_usb_hid: false,
-            has_battery: false,
             has_bluetooth_codec: true,
-            has_usb_audio_stream: false,
             has_volume: true,
             volume_scales: vec![60],
-            has_volume_limit: false,
-            has_call_tip_volume: false,
-            has_channel_balance: false,
-            has_gain: false,
-            has_dac_filter: false,
-            has_distortion_comp: false,
-            has_eq_switch: false,
-            has_peq: false,
-            peq_bands: 0,
-            peq_needs_save_to_dac: false,
-            has_display: false,
-            has_screen_rotation: false,
-            has_charge_protection: false,
-            has_car_mode: false,
-            has_uac_mode: false,
             has_bt_multipoint: true,
             has_bt_codec_mask: true,
-            has_button_mapping: false,
             has_device_rename: true,
-            has_idle_power_off: false,
             has_danger_zone: true,
+            ..Self::none()
         }
     }
 
@@ -273,33 +272,14 @@ impl DeviceCapabilities {
     pub fn legacy_gaia(has_battery: bool) -> Self {
         Self {
             supports_ble: true,
-            supports_usb_hid: false,
             has_battery,
             has_bluetooth_codec: true,
-            has_usb_audio_stream: false,
             has_volume: true,
             volume_scales: vec![60],
-            has_volume_limit: false,
-            has_call_tip_volume: false,
-            has_channel_balance: false,
             has_gain: true,
             has_dac_filter: true,
-            has_distortion_comp: false,
             has_eq_switch: true,
-            has_peq: false,
-            peq_bands: 0,
-            peq_needs_save_to_dac: false,
-            has_display: false,
-            has_screen_rotation: false,
-            has_charge_protection: false,
-            has_car_mode: false,
-            has_uac_mode: false,
-            has_bt_multipoint: false,
-            has_bt_codec_mask: false,
-            has_button_mapping: false,
-            has_device_rename: false,
-            has_idle_power_off: false,
-            has_danger_zone: false,
+            ..Self::none()
         }
     }
 }
@@ -394,7 +374,7 @@ impl BleMatchRule {
 }
 
 /// Serializable metadata describing a registered DAC driver for UI/CLI discovery.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupportedDeviceInfo {
     pub id: &'static str,
     pub vendor: &'static str,
@@ -404,6 +384,62 @@ pub struct SupportedDeviceInfo {
     pub usb_vid: Option<u16>,
     pub usb_pid: Option<u16>,
     pub verified_on_hardware: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ButtonOption {
+    pub id: u8,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ButtonMappingCatalog {
+    pub prev_single: &'static [ButtonOption],
+    pub prev_double: &'static [ButtonOption],
+    pub next: &'static [ButtonOption],
+    pub wheel_double: &'static [ButtonOption],
+}
+
+pub const BTR17_PREV_SINGLE_OPTS: &[ButtonOption] = &[
+    ButtonOption { id: 0, label: "Volume +" },
+    ButtonOption { id: 1, label: "Previous Track" },
+    ButtonOption { id: 3, label: "Switch EQ" },
+];
+
+pub const BTR17_PREV_DOUBLE_OPTS: &[ButtonOption] = &[
+    ButtonOption { id: 0, label: "Volume +" },
+    ButtonOption { id: 1, label: "Previous Track" },
+    ButtonOption { id: 2, label: "Switch EQ" },
+];
+
+pub const BTR17_NEXT_OPTS: &[ButtonOption] = &[
+    ButtonOption { id: 0, label: "Volume −" },
+    ButtonOption { id: 1, label: "Next Track" },
+    ButtonOption { id: 2, label: "Switch EQ" },
+];
+
+pub const BTR17_WHEEL_DOUBLE_OPTS: &[ButtonOption] = &[
+    ButtonOption { id: 0, label: "Default" },
+    ButtonOption { id: 1, label: "Next Track" },
+];
+
+pub const BTR17_BUTTON_OPTIONS: ButtonMappingCatalog = ButtonMappingCatalog {
+    prev_single: BTR17_PREV_SINGLE_OPTS,
+    prev_double: BTR17_PREV_DOUBLE_OPTS,
+    next: BTR17_NEXT_OPTS,
+    wheel_double: BTR17_WHEEL_DOUBLE_OPTS,
+};
+
+/// Active driver lookup tables & defaults served to UI, tray, and CLI.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeviceCatalog {
+    pub driver_id: &'static str,
+    pub dac_filters: &'static [DacFilterInfo],
+    pub eq_presets: &'static [EqPresetInfo],
+    pub bt_codec_bits: &'static [BtCodecBitInfo],
+    pub button_options: ButtonMappingCatalog,
+    pub default_flat_bands: Vec<PeqBand>,
+    pub supported_devices: Vec<SupportedDeviceInfo>,
 }
 
 /// Device driver abstraction implemented for each supported DAC/AMP model.
@@ -425,7 +461,33 @@ pub trait DeviceDriver: Send + Sync {
     fn eq_presets(&self) -> &'static [EqPresetInfo] {
         BTR17_EQ_PRESETS
     }
+    fn bt_codec_bits(&self) -> &'static [BtCodecBitInfo] {
+        BTR17_BT_CODEC_BITS
+    }
+    fn button_options(&self) -> ButtonMappingCatalog {
+        BTR17_BUTTON_OPTIONS
+    }
     fn usb_audio_hints(&self) -> &'static [&'static str];
+
+    fn usb_vid_pid(&self) -> Option<(u16, u16)> {
+        self.usb_match().map(|r| (r.vid, r.pid))
+    }
+
+    fn catalog(&self, transport: Option<TransportKind>) -> DeviceCatalog {
+        let preferred_transport = transport
+            .or_else(|| self.ble_protocol().map(|_| TransportKind::Ble))
+            .unwrap_or(TransportKind::UsbHid);
+        let peq_bands = self.capabilities(preferred_transport).peq_bands.max(1);
+        DeviceCatalog {
+            driver_id: self.id(),
+            dac_filters: self.dac_filters(),
+            eq_presets: self.eq_presets(),
+            bt_codec_bits: self.bt_codec_bits(),
+            button_options: self.button_options(),
+            default_flat_bands: default_flat_bands_for_count(peq_bands),
+            supported_devices: DriverRegistry::global().supported_info(),
+        }
+    }
 
     fn info(&self) -> SupportedDeviceInfo {
         let usb = self.usb_match();
@@ -1031,6 +1093,12 @@ impl DriverRegistry {
 
     pub fn default_driver(&self) -> &'static dyn DeviceDriver {
         &DRIVER_BTR17
+    }
+
+    pub fn resolve_or_default(&self, driver_id: Option<&str>) -> &'static dyn DeviceDriver {
+        driver_id
+            .and_then(|id| self.by_id(id))
+            .unwrap_or_else(|| self.default_driver())
     }
 
     pub fn match_usb(

@@ -1,3 +1,5 @@
+pub mod codec;
+pub mod command;
 pub mod device;
 pub mod dfu;
 pub mod driver;
@@ -8,6 +10,8 @@ pub mod fiio_usb_hid;
 pub mod peq;
 pub mod trace;
 
+pub use codec::*;
+pub use command::*;
 pub use device::*;
 pub use dfu::*;
 pub use driver::*;

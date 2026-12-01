@@ -1,31 +1,13 @@
-use std::f64::consts::PI;
-
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::device::{PeqBand, PeqFilterType};
 
-pub const DEFAULT_PEQ_SAMPLE_RATE: f64 = 48_000.0;
 pub const BTR17_MAX_PEQ_BANDS: usize = 10;
 
 /// Default 10-band graphic frequencies on FiiO BTR17.
 pub const BTR17_DEFAULT_FREQS: [u16; BTR17_MAX_PEQ_BANDS] =
     [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BiquadCoeffs {
-    pub b0: f64,
-    pub b1: f64,
-    pub b2: f64,
-    pub a1: f64,
-    pub a2: f64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ResponsePoint {
-    pub freq_hz: f64,
-    pub db: f64,
-}
 
 /// Portable PEQ preset structure used for AutoEQ `.txt` and `fiiocontrol-oss` JSON import/export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,130 +27,41 @@ pub enum PeqParseError {
 
 /// Build default flat 10-band PEQ table matching BTR17 factory defaults.
 pub fn default_flat_bands() -> Vec<PeqBand> {
-    BTR17_DEFAULT_FREQS
-        .iter()
-        .enumerate()
-        .map(|(i, &freq_hz)| PeqBand {
-            index: i as u8,
-            freq_hz,
-            gain_db: 0.0,
-            q: 0.71,
-            filter_type: PeqFilterType::Pk,
-        })
-        .collect()
+    default_flat_bands_for_count(BTR17_MAX_PEQ_BANDS as u8)
 }
 
-/// Compute normalized RBJ Audio EQ Cookbook biquad coefficients for a single PEQ band.
-pub fn biquad_coeffs(band: &PeqBand, sample_rate: f64) -> BiquadCoeffs {
-    let gain = band.gain_db as f64;
-    if gain.abs() < 1e-4 {
-        return BiquadCoeffs {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-        };
-    }
-
-    let sr = sample_rate.max(8_000.0);
-    let fc = (band.freq_hz as f64).clamp(10.0, sr * 0.49);
-    let q = (band.q as f64).clamp(0.1, 20.0);
-    let a = 10.0_f64.powf(gain / 40.0);
-    let w0 = 2.0 * PI * fc / sr;
-    let cos_w0 = w0.cos();
-    let sin_w0 = w0.sin();
-    let alpha = sin_w0 / (2.0 * q);
-
-    let (b0, b1, b2, a0, a1, a2) = match band.filter_type {
-        PeqFilterType::Pk => (
-            1.0 + alpha * a,
-            -2.0 * cos_w0,
-            1.0 - alpha * a,
-            1.0 + alpha / a,
-            -2.0 * cos_w0,
-            1.0 - alpha / a,
-        ),
-        PeqFilterType::Lsc => {
-            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-            (
-                a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
-                2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
-                a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
-                (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
-                -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
-                (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
-            )
-        }
-        PeqFilterType::Hsc => {
-            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-            (
-                a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
-                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
-                a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
-                (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
-                2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
-                (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
-            )
-        }
-    };
-
-    BiquadCoeffs {
-        b0: b0 / a0,
-        b1: b1 / a0,
-        b2: b2 / a0,
-        a1: a1 / a0,
-        a2: a2 / a0,
-    }
-}
-
-/// Evaluate exact frequency response magnitude (in dB) of a biquad at `freq_hz`.
-pub fn biquad_magnitude_db(c: &BiquadCoeffs, freq_hz: f64, sample_rate: f64) -> f64 {
-    let w = 2.0 * PI * freq_hz / sample_rate.max(8_000.0);
-    let cos_w = w.cos();
-    let cos_2w = (2.0 * w).cos();
-    let sin_w = w.sin();
-    let sin_2w = (2.0 * w).sin();
-
-    let num_re = c.b0 + c.b1 * cos_w + c.b2 * cos_2w;
-    let num_im = -(c.b1 * sin_w + c.b2 * sin_2w);
-    let den_re = 1.0 + c.a1 * cos_w + c.a2 * cos_2w;
-    let den_im = -(c.a1 * sin_w + c.a2 * sin_2w);
-
-    let mag_sq = (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1e-24);
-    10.0 * mag_sq.max(1e-24).log10()
-}
-
-pub fn band_magnitude_db(band: &PeqBand, freq_hz: f64, sample_rate: f64) -> f64 {
-    let coeffs = biquad_coeffs(band, sample_rate);
-    biquad_magnitude_db(&coeffs, freq_hz, sample_rate)
-}
-
-/// Compute log-spaced combined PEQ response curve from 20 Hz to 20 kHz.
-pub fn combined_response_curve(
-    bands: &[PeqBand],
-    master_gain_db: f32,
-    sample_rate: f64,
-    num_points: usize,
-) -> Vec<ResponsePoint> {
-    let count = num_points.max(2);
-    let coeffs: Vec<BiquadCoeffs> = bands.iter().map(|b| biquad_coeffs(b, sample_rate)).collect();
-    let f_min = 20.0_f64;
-    let f_max = 20_000.0_f64;
-    let log_min = f_min.ln();
-    let log_max = f_max.ln();
-
-    (0..count)
-        .map(|i| {
-            let t = (i as f64) / ((count - 1) as f64);
-            let freq_hz = (log_min + t * (log_max - log_min)).exp();
-            let sum_db: f64 = coeffs
-                .iter()
-                .map(|c| biquad_magnitude_db(c, freq_hz, sample_rate))
-                .sum();
-            ResponsePoint {
+/// Build default flat PEQ bands for an arbitrary driver band count (e.g. 5, 10, 20).
+pub fn default_flat_bands_for_count(count: u8) -> Vec<PeqBand> {
+    let n = count.clamp(1, 31) as usize;
+    if n == BTR17_MAX_PEQ_BANDS {
+        return BTR17_DEFAULT_FREQS
+            .iter()
+            .enumerate()
+            .map(|(i, &freq_hz)| PeqBand {
+                index: i as u8,
                 freq_hz,
-                db: sum_db + (master_gain_db as f64),
+                gain_db: 0.0,
+                q: 0.71,
+                filter_type: PeqFilterType::Pk,
+            })
+            .collect();
+    }
+    let min_log = 32.0_f64.ln();
+    let max_log = 16_000.0_f64.ln();
+    (0..n)
+        .map(|i| {
+            let t = if n == 1 {
+                0.5
+            } else {
+                (i as f64) / ((n - 1) as f64)
+            };
+            let freq_hz = (min_log + t * (max_log - min_log)).exp().round() as u16;
+            PeqBand {
+                index: i as u8,
+                freq_hz: freq_hz.clamp(20, 20_000),
+                gain_db: 0.0,
+                q: 0.71,
+                filter_type: PeqFilterType::Pk,
             }
         })
         .collect()
@@ -463,43 +356,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn biquad_pk_lsc_hsc_responses_match_expected_gains() {
-        let pk = PeqBand {
-            index: 0,
-            freq_hz: 1000,
-            gain_db: 6.0,
-            q: 1.41,
-            filter_type: PeqFilterType::Pk,
-        };
-        assert!((band_magnitude_db(&pk, 1000.0, DEFAULT_PEQ_SAMPLE_RATE) - 6.0).abs() < 0.05);
-        assert!(band_magnitude_db(&pk, 20.0, DEFAULT_PEQ_SAMPLE_RATE).abs() < 0.05);
-        assert!(band_magnitude_db(&pk, 20_000.0, DEFAULT_PEQ_SAMPLE_RATE).abs() < 0.15);
+    fn default_flat_bands_scales_for_arbitrary_band_counts() {
+        let b10 = default_flat_bands_for_count(10);
+        assert_eq!(b10.len(), 10);
+        assert_eq!(b10[0].freq_hz, 32);
+        assert_eq!(b10[9].freq_hz, 16_000);
 
-        let lsc = PeqBand {
-            index: 1,
-            freq_hz: 100,
-            gain_db: 6.0,
-            q: 0.71,
-            filter_type: PeqFilterType::Lsc,
-        };
-        assert!((band_magnitude_db(&lsc, 20.0, DEFAULT_PEQ_SAMPLE_RATE) - 6.0).abs() < 0.25);
-        assert!(band_magnitude_db(&lsc, 10_000.0, DEFAULT_PEQ_SAMPLE_RATE).abs() < 0.05);
+        let b5 = default_flat_bands_for_count(5);
+        assert_eq!(b5.len(), 5);
+        assert_eq!(b5[0].freq_hz, 32);
+        assert_eq!(b5[4].freq_hz, 16_000);
+        assert!(b5.windows(2).all(|w| w[0].freq_hz < w[1].freq_hz));
 
-        let hsc = PeqBand {
-            index: 2,
-            freq_hz: 6000,
-            gain_db: -6.0,
-            q: 0.71,
-            filter_type: PeqFilterType::Hsc,
-        };
-        assert!(band_magnitude_db(&hsc, 50.0, DEFAULT_PEQ_SAMPLE_RATE).abs() < 0.05);
-        assert!((band_magnitude_db(&hsc, 18_000.0, DEFAULT_PEQ_SAMPLE_RATE) + 6.0).abs() < 0.4);
-
-        let curve = combined_response_curve(&default_flat_bands(), -3.5, DEFAULT_PEQ_SAMPLE_RATE, 64);
-        assert_eq!(curve.len(), 64);
-        assert!((curve[0].freq_hz - 20.0).abs() < 0.01);
-        assert!((curve[63].freq_hz - 20_000.0).abs() < 0.5);
-        assert!(curve.iter().all(|p| (p.db + 3.5).abs() < 0.01));
+        let b20 = default_flat_bands_for_count(20);
+        assert_eq!(b20.len(), 20);
+        assert!(b20.windows(2).all(|w| w[0].freq_hz < w[1].freq_hz));
     }
 
     #[test]
