@@ -26,10 +26,7 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 - **Verified BTR17 BLE quirks**:
   - **0-based indexing**: `brightness` (`0x050501`/`0x150501`) encodes levels `1..5` as `0..4`; `auto_screen_off_time` (`0x050601`/`0x150601`) encodes `5..30s` (5s step) as `0..5`.
   - **Multi-frame / batch GETs**: `GET_DEVICE_NAME (0x080101)` streams `0xFF <total_len> <chunk0>` + `<chunk1> 0xFF`; `GET_EQ_BAND (0x030D01)` requires payload `[start, count]` (e.g. `[0, 10]`) and returns 9-byte frames `[seq, idx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]`. `GET_EQ_NAME (0x030C01)` times out on BTR17 v1.28.
-- **USB HID quirks**:
-  - macOS splits Interface 4 into two HID collections; match `usage_page == 0x0001 && usage == 0x0000` (fall back to `interface_number == 4` when `usage_page == 0` on Linux `hidraw`).
-  - Drain stale queued reports and skip all-zero dummy reports (`07 00 00 ...`) until a valid `0xBB 0x0B` frame arrives.
-  - `CMD 22 (0x16)` is the active UAC PEQ preset (`0` = OFF, `160..169` = `USER1..10`, `240` = Bypass). `CMD 26` always returns `0x00`; derive USB EQ enabled from `CMD 22`. Skip `CMD 21` (bands) and `CMD 23` (master gain) when `preset == 0` (device sends no reply).
+- **USB HID**: Read the [BTR17 USB HID specification](docs/btr17-protocol.md#4-transport-usb--hid-report-id-0x07-uac-peq) before changing HID discovery, report handling, or UAC PEQ reads.
 
 ## Hardware safety
 
