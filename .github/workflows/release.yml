@@ -35,7 +35,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   publish-tauri:
-    name: Build ${{ matrix.platform }} (${{ matrix.target }})
+    name: Build ${{ matrix.platform }} (${{ matrix.label }})
     needs: [verify-version, check]
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -43,13 +43,20 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            target: aarch64-apple-darwin
-          - platform: macos-latest
-            target: x86_64-apple-darwin
+            label: aarch64 + x86_64
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            primary_target: aarch64-apple-darwin
+            secondary_target: x86_64-apple-darwin
           - platform: windows-latest
-            target: x86_64-pc-windows-msvc
+            label: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
+            primary_target: x86_64-pc-windows-msvc
+            secondary_target: ""
           - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            label: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+            primary_target: x86_64-unknown-linux-gnu
+            secondary_target: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -81,24 +88,40 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: swatinem/rust-cache@v2
 
       - name: Install frontend dependencies
         run: pnpm --dir app install --frozen-lockfile
 
-      - name: Build & bundle Tauri app
-        uses: tauri-apps/tauri-action@v0
+      - name: Configure optional macOS signing credentials
+        if: runner.os == 'macOS'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional macOS code signing & notarization (prevents Bluetooth permission resets on update)
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<EOF_CERT"
+              printf '%s\n' "$APPLE_CERTIFICATE"
+              echo "EOF_CERT"
+              [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+              [ -n "$APPLE_SIGNING_IDENTITY" ] && echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+              [ -n "$APPLE_ID" ] && echo "APPLE_ID=$APPLE_ID"
+              [ -n "$APPLE_PASSWORD" ] && echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+              [ -n "$APPLE_TEAM_ID" ] && echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Build & bundle Tauri app (${{ matrix.primary_target }})
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: app
           tagName: v${{ needs.verify-version.outputs.version }}
@@ -106,4 +129,18 @@ jobs:
           releaseBody: "Cross-platform desktop release for macOS (.dmg), Windows (.msi/.exe), and Linux (.AppImage/.deb with automatic udev rules)."
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.primary_target }}
+
+      - name: Build & bundle Tauri app (${{ matrix.secondary_target }})
+        if: matrix.secondary_target != ''
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: v${{ needs.verify-version.outputs.version }}
+          releaseName: "DacPilot v${{ needs.verify-version.outputs.version }}"
+          releaseBody: "Cross-platform desktop release for macOS (.dmg), Windows (.msi/.exe), and Linux (.AppImage/.deb with automatic udev rules)."
+          releaseDraft: true
+          prerelease: false
+          args: --target ${{ matrix.secondary_target }}

@@ -548,13 +548,14 @@ mod windows_wasapi {
             if fmt_ptr.is_null() {
                 continue;
             }
-            let wf: WAVEFORMATEX = *fmt_ptr;
+            let wf: WAVEFORMATEX = std::ptr::read_unaligned(fmt_ptr);
             let bit_depth = if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE
                 && wf.cbSize as usize
                     >= std::mem::size_of::<WAVEFORMATEXTENSIBLE>()
                         - std::mem::size_of::<WAVEFORMATEX>()
             {
-                let ext = &*(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
+                let ext: WAVEFORMATEXTENSIBLE =
+                    std::ptr::read_unaligned(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
                 let valid = ext.Samples.wValidBitsPerSample;
                 if valid > 0 {
                     Some(valid)
