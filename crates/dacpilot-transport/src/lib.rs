@@ -1,5 +1,7 @@
 pub mod ble;
+pub mod now_playing;
 pub mod os_audio;
+pub mod trace;
 pub mod usb;
 pub mod watcher;
 
@@ -13,7 +15,9 @@ use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 
 pub use ble::{BleBtr17Transport, BleTransport};
+pub use now_playing::{query_now_playing, NowPlayingInfo};
 pub use os_audio::{query_btr17_usb_audio_format, query_usb_audio_format};
+pub use trace::{protocol_tracer, ProtocolTracer};
 pub use usb::{UsbBtr17Transport, UsbHidTransport};
 pub use watcher::{DeviceWatcher, ReconnectBackoff, WatchEvent};
 

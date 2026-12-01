@@ -1,0 +1,16 @@
+# Winget manifest template (update PackageVersion, InstallerUrl, and InstallerSha256 per release)
+PackageIdentifier: DacPilot.DacPilot
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: DacPilot Contributors
+PackageName: DacPilot
+License: MIT
+ShortDescription: Cross-platform monitor, controller, and 10-band PEQ editor for USB/Bluetooth DAC/AMPs.
+PackageUrl: https://github.com/maciekb/dacpilot
+Installers:
+  - Architecture: x64
+    InstallerType: wix
+    InstallerUrl: https://github.com/maciekb/dacpilot/releases/download/v0.1.0/DacPilot_0.1.0_x64_en-US.msi
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

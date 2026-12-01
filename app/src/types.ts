@@ -128,11 +128,55 @@ export interface DeviceState {
   bt_codecs_supported_mask: number | null;
 }
 
+export interface NowPlayingInfo {
+  title: string;
+  artist: string | null;
+  album: string | null;
+  app: string | null;
+  playing: boolean;
+}
+
+export interface TraceEntry {
+  seq: number;
+  timestamp_ms: number;
+  transport: TransportKind;
+  direction: "tx" | "rx";
+  summary: string;
+  hex: string;
+}
+
+export interface DfuPartition {
+  index: number;
+  partition_type: number;
+  offset: number;
+  length: number;
+}
+
+export interface DfuReport {
+  magic: string;
+  header_offset: number;
+  file_size: number;
+  sha256_hex: string;
+  header_id: string | null;
+  soc_hint: string | null;
+  fiio_version: string | null;
+  build_dates: string[];
+  partitions: DfuPartition[];
+  detected_dsp_codecs: string[];
+}
+
 export interface AppSettings {
   auto_switch: boolean;
   close_to_tray: boolean;
   poll_interval_sec: number;
   autostart: boolean;
+  show_now_playing: boolean;
+  global_shortcuts_enabled: boolean;
+  shortcut_toggle_gain: string;
+  shortcut_cycle_profile: string;
+  auto_profile_ble_id: string | null;
+  auto_profile_usb_id: string | null;
+  protocol_inspector_enabled: boolean;
 }
 
 export interface StaticCatalog {
@@ -192,6 +236,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   close_to_tray: true,
   poll_interval_sec: 4,
   autostart: false,
+  show_now_playing: true,
+  global_shortcuts_enabled: false,
+  shortcut_toggle_gain: "CmdOrCtrl+Shift+G",
+  shortcut_cycle_profile: "CmdOrCtrl+Shift+E",
+  auto_profile_ble_id: null,
+  auto_profile_usb_id: null,
+  protocol_inspector_enabled: false,
 };
 
 export const BTR17_DEFAULT_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;

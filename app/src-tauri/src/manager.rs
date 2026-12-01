@@ -7,20 +7,26 @@ use dacpilot_protocol::{
     VolumeSteps,
 };
 use dacpilot_transport::{
-    ActiveTransport, BleBtr17Transport, DeviceWatcher, UsbBtr17Transport, WatchEvent,
+    protocol_tracer, query_now_playing, ActiveTransport, BleBtr17Transport, DeviceWatcher,
+    NowPlayingInfo, UsbBtr17Transport, WatchEvent,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex, Notify};
 
+use crate::profiles;
 use crate::settings::{apply_autostart, load_settings, save_settings, AppSettings};
+use crate::shortcuts::sync_global_shortcuts;
 use crate::tray::update_tray;
 
 pub const EVENT_DEVICE_STATE: &str = "device-state";
 pub const EVENT_APP_SETTINGS: &str = "app-settings";
+pub const EVENT_NOW_PLAYING: &str = "now-playing";
+pub const EVENT_PROTOCOL_TRACE: &str = "protocol-trace";
 
 pub struct AppState {
     transport: Mutex<Option<ActiveTransport>>,
     device_state: Mutex<DeviceState>,
+    now_playing: Mutex<Option<NowPlayingInfo>>,
     settings: Mutex<AppSettings>,
     watcher: DeviceWatcher,
     ble_listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -28,6 +34,7 @@ pub struct AppState {
     close_to_tray: AtomicBool,
     auto_switch: AtomicBool,
     manual_disconnect: AtomicBool,
+    last_profile_idx: Mutex<usize>,
 }
 
 impl AppState {
@@ -35,10 +42,12 @@ impl AppState {
         let (watcher, watch_rx) = DeviceWatcher::start(initial_settings.auto_switch);
         let close_to_tray = AtomicBool::new(initial_settings.close_to_tray);
         let auto_switch = AtomicBool::new(initial_settings.auto_switch);
+        protocol_tracer().set_enabled(initial_settings.protocol_inspector_enabled);
 
         let state = Arc::new(Self {
             transport: Mutex::new(None),
             device_state: Mutex::new(DeviceState::default()),
+            now_playing: Mutex::new(None),
             settings: Mutex::new(initial_settings),
             watcher,
             ble_listener: Mutex::new(None),
@@ -46,6 +55,7 @@ impl AppState {
             close_to_tray,
             auto_switch,
             manual_disconnect: AtomicBool::new(false),
+            last_profile_idx: Mutex::new(0),
         });
         (state, watch_rx)
     }
@@ -74,6 +84,10 @@ impl AppState {
         self.settings.lock().await.clone()
     }
 
+    pub async fn get_now_playing(&self) -> Option<NowPlayingInfo> {
+        self.now_playing.lock().await.clone()
+    }
+
     pub async fn publish_state(&self, app: &AppHandle) -> DeviceState {
         let snapshot = self.device_state.lock().await.clone();
         let settings = self.settings.lock().await.clone();
@@ -83,12 +97,12 @@ impl AppState {
     }
 
     pub async fn update_settings(
-        &self,
+        self: &Arc<Self>,
         app: &AppHandle,
         mut next: AppSettings,
     ) -> Result<AppSettings, String> {
-        let prev_autostart = self.settings.lock().await.autostart;
-        if next.autostart != prev_autostart {
+        let prev = self.settings.lock().await.clone();
+        if next.autostart != prev.autostart {
             next.autostart = apply_autostart(app, next.autostart)?;
         }
 
@@ -97,9 +111,17 @@ impl AppState {
             next.poll_interval_sec = next.poll_interval_sec.clamp(2, 60);
         }
 
+        let shortcuts_changed = next.global_shortcuts_enabled != prev.global_shortcuts_enabled
+            || next.shortcut_toggle_gain != prev.shortcut_toggle_gain
+            || next.shortcut_cycle_profile != prev.shortcut_cycle_profile;
+        if shortcuts_changed {
+            sync_global_shortcuts(app, self, &next)?;
+        }
+
         self.close_to_tray
             .store(next.close_to_tray, Ordering::Relaxed);
         self.auto_switch.store(next.auto_switch, Ordering::Relaxed);
+        protocol_tracer().set_enabled(next.protocol_inspector_enabled);
 
         if next.auto_switch {
             self.manual_disconnect.store(false, Ordering::Relaxed);
@@ -189,7 +211,7 @@ impl AppState {
 
         // 2. Configurable lightweight live telemetry polling loop
         let state_poll = Arc::clone(self);
-        let app_poll = app;
+        let app_poll = app.clone();
         tauri::async_runtime::spawn(async move {
             loop {
                 let interval_sec = state_poll.settings.lock().await.poll_interval_sec;
@@ -249,6 +271,54 @@ impl AppState {
                     Err(_) => {
                         state_poll.handle_unexpected_disconnect(&app_poll).await;
                     }
+                }
+            }
+        });
+
+        // 3. Host Now Playing poller (only runs while main window is visible & widget enabled)
+        let state_np = Arc::clone(self);
+        let app_np = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let enabled = state_np.settings.lock().await.show_now_playing;
+                let visible = app_np
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+
+                if enabled && visible {
+                    let next = tokio::task::spawn_blocking(query_now_playing)
+                        .await
+                        .ok()
+                        .flatten();
+                    let changed = {
+                        let mut cur = state_np.now_playing.lock().await;
+                        if *cur != next {
+                            *cur = next.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let _ = app_np.emit(EVENT_NOW_PLAYING, &next);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        });
+
+        // 4. Live Protocol Inspector frame forwarder
+        let app_trace = app;
+        tauri::async_runtime::spawn(async move {
+            let mut rx = protocol_tracer().subscribe();
+            loop {
+                match rx.recv().await {
+                    Ok(entry) => {
+                        let _ = app_trace.emit(EVENT_PROTOCOL_TRACE, &entry);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -333,7 +403,53 @@ impl AppState {
         }
 
         self.poll_notify.notify_one();
-        Ok(self.publish_state(app).await)
+        let published = self.publish_state(app).await;
+
+        // Automation rule: auto-apply configured headphone profile for BLE / USB transport
+        let auto_profile_id = {
+            let s = self.settings.lock().await;
+            if is_ble {
+                s.auto_profile_ble_id.clone()
+            } else {
+                s.auto_profile_usb_id.clone()
+            }
+        };
+        if let Some(pid) = auto_profile_id {
+            if let Some(profile) = profiles::load_profiles(app)
+                .into_iter()
+                .find(|p| p.id == pid)
+            {
+                if let Ok(after_profile) = self.apply_headphone_profile(app, profile).await {
+                    return Ok(after_profile);
+                }
+            }
+        }
+
+        Ok(published)
+    }
+
+    /// Toggle Low ↔ High gain (used by global keyboard shortcut).
+    pub async fn toggle_gain(&self, app: &AppHandle) -> Result<DeviceState, String> {
+        let next_high = {
+            let ds = self.device_state.lock().await;
+            ds.gain != Some(GainLevel::High)
+        };
+        self.set_gain(app, next_high).await
+    }
+
+    /// Cycle through saved headphone profiles (used by global keyboard shortcut).
+    pub async fn cycle_next_profile(&self, app: &AppHandle) -> Result<DeviceState, String> {
+        let list = profiles::load_profiles(app);
+        if list.is_empty() {
+            return Err("No saved headphone profiles to cycle".into());
+        }
+        let chosen = {
+            let mut idx = self.last_profile_idx.lock().await;
+            let pos = *idx % list.len();
+            *idx = (pos + 1) % list.len();
+            list[pos].clone()
+        };
+        self.apply_headphone_profile(app, chosen).await
     }
 
     pub async fn handle_unexpected_disconnect(&self, app: &AppHandle) {

@@ -10,15 +10,18 @@ Cross-platform desktop monitor, controller, and PEQ editor for USB/Bluetooth DAC
 - **Unified 10-band interactive PEQ editor (USB + BLE)**: draggable SVG frequency-response graph (20 Hz – 20 kHz, RBJ biquad math for `PK`/`LSC`/`HSC`, mouse-wheel `Q`, 110 ms write debounce), `Flat`/`Revert`/`Reset Preset`/`Save to DAC`, **AutoEQ / EqualizerAPO (`.txt`)** & **`fiiocontrol-oss` JSON** import/export, and a local **Headphone Profiles** library (*PEQ + Master Gain + Gain + DAC Filter*).
 - **Full BTR17 hardware controls**: ESS DAC filters, channel balance, volume limits/call/tip volumes, H2/H3 harmonic distortion compensation, BT codec mask, BT device rename, display/power settings, hardware button remapping, and a double-confirmed *Danger Zone* (Power Off, Clear Pairings, Factory Reset).
 - **Multi-DAC architecture**: `DeviceDriver` trait, `DeviceCapabilities`, and `DriverRegistry` dynamically adapt both UI and tray controls across FiiO `BT_GAIA_V3_4` (BTR17, BTR25, UTWS17, BR15 R2R, BT11, Air Link), `BT_GAIA_V3_1` (BTR15, BTR13, BTR7, K19, Q15, Retro Nano), FiiO USB HID dongles (KA17, KA15, QX13, JA11), legacy GAIA v1/v2 (K9/K9 Pro, BTA30 Pro, BTR5), and Qudelix-5K.
+- **Desktop integrations & automations**: host *Now Playing* widget (macOS / Windows SMTC / Linux MPRIS), opt-in global shortcuts (`Cmd/Ctrl+Shift+G` Toggle Gain, `Cmd/Ctrl+Shift+E` Cycle Profile), and automatic per-transport headphone profile rules (BT ↔ USB).
+- **Developer diagnostics & packaging**: opt-in live TX/RX **Protocol Inspector** with anonymized log export, read-only Qualcomm/FiiO **DFU `APPUHDR5` Firmware Inspector** (GUI + `dacpilot inspect-dfu`), GitHub Actions CI & cross-platform release matrix, and Homebrew Cask / Winget templates.
 
 ## Workspace Layout
 
-- `crates/dacpilot-protocol` — Pure, I/O-free Rust protocol codecs (`BT_GAIA_V3_4`, `BT_GAIA_V3_1`, GAIA Legacy, FiiO USB HID), RBJ biquad math, AutoEQ/JSON codecs, `DeviceState`, and `DriverRegistry`.
-- `crates/dacpilot-transport` — Cross-platform BLE (`btleplug`), USB HID (`hidapi`), `DeviceWatcher`, and OS Audio format readers (`os_audio`).
-- `crates/dacpilot-cli` — Standalone CLI (`dacpilot status`, `dacpilot devices`, `dacpilot inspect-ble`, and hardware setters).
-- `app/` — Tauri v2 + React/TypeScript desktop app with active menu bar/tray, interactive SVG PEQ editor, and headphone profile storage.
+- `crates/dacpilot-protocol` — Pure, I/O-free Rust protocol codecs (`BT_GAIA_V3_4`, `BT_GAIA_V3_1`, GAIA Legacy, FiiO USB HID), RBJ biquad math, AutoEQ/JSON codecs, read-only `APPUHDR5` DFU inspector, trace log anonymizer, `DeviceState`, and `DriverRegistry`.
+- `crates/dacpilot-transport` — Cross-platform BLE (`btleplug`), USB HID (`hidapi`), `DeviceWatcher`, OS Audio format readers (`os_audio`), host *Now Playing* (`now_playing`), and `ProtocolTracer`.
+- `crates/dacpilot-cli` — Standalone CLI (`dacpilot status`, `dacpilot devices`, `dacpilot inspect-ble`, `dacpilot inspect-dfu <file.bin>`, and hardware setters).
+- `app/` — Tauri v2 + React/TypeScript desktop app with active menu bar/tray, interactive SVG PEQ editor, global shortcuts, diagnostics panel, and headphone profile storage.
 - `docs/btr17-protocol.md` — Verified BTR17 v1.28 BLE GAIA v3 & USB HID protocol specification.
-- `udev/99-dacpilot.rules` — Canonical Linux udev rules for non-root USB HID access (FiiO `2972:*` and Qudelix-5K `0a12:4007`).
+- `udev/99-dacpilot.rules` — Canonical Linux udev rules for non-root USB HID access (FiiO `2972:*` and Qudelix-5K `0a12:4007`; auto-bundled in `.deb`).
+- `.github/workflows/` & `packaging/` — CI checks, cross-platform Tauri release matrix, Homebrew Cask, and Winget manifest templates.
 
 ## Quick Start
 

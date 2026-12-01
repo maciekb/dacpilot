@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { AdvancedSettings } from "./AdvancedSettings";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { PeqEditor } from "./PeqEditor";
 import {
   DEFAULT_SETTINGS,
@@ -10,6 +11,7 @@ import {
   type AppSettings,
   type DeviceState,
   type HeadphoneProfile,
+  type NowPlayingInfo,
   type ProtocolFamily,
   type StaticCatalog,
   type UsbAudioFormat,
@@ -59,6 +61,7 @@ export function App() {
   const [state, setState] = useState<DeviceState>(EMPTY_STATE);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [profiles, setProfiles] = useState<HeadphoneProfile[]>([]);
+  const [nowPlaying, setNowPlaying] = useState<NowPlayingInfo | null>(null);
   const [catalog, setCatalog] = useState<StaticCatalog>({
     dac_filters: [],
     eq_presets: [],
@@ -73,9 +76,11 @@ export function App() {
     invoke<DeviceState>("get_state").then(setState).catch(() => {});
     invoke<AppSettings>("get_app_settings").then(setSettings).catch(() => {});
     invoke<HeadphoneProfile[]>("list_profiles").then(setProfiles).catch(() => {});
+    invoke<NowPlayingInfo | null>("get_now_playing").then(setNowPlaying).catch(() => {});
 
     let unlistenState: (() => void) | undefined;
     let unlistenSettings: (() => void) | undefined;
+    let unlistenNowPlaying: (() => void) | undefined;
 
     listen<DeviceState>("device-state", (event) => {
       setState(event.payload);
@@ -89,9 +94,16 @@ export function App() {
       unlistenSettings = fn;
     });
 
+    listen<NowPlayingInfo | null>("now-playing", (event) => {
+      setNowPlaying(event.payload);
+    }).then((fn) => {
+      unlistenNowPlaying = fn;
+    });
+
     return () => {
       unlistenState?.();
       unlistenSettings?.();
+      unlistenNowPlaying?.();
     };
   }, []);
 
@@ -250,6 +262,21 @@ export function App() {
           </div>
         )}
       </section>
+
+      {settings.show_now_playing && nowPlaying && (
+        <section className="now-playing-bar" aria-label="Now playing on host">
+          <span className="np-dot" data-playing={nowPlaying.playing ? "true" : "false"} />
+          <div className="np-meta">
+            <strong className="np-title">{nowPlaying.title}</strong>
+            {(nowPlaying.artist || nowPlaying.album) && (
+              <span className="label">
+                {[nowPlaying.artist, nowPlaying.album].filter(Boolean).join(" · ")}
+              </span>
+            )}
+          </div>
+          {nowPlaying.app && <span className="tag">{nowPlaying.app}</span>}
+        </section>
+      )}
 
       {(showAudioDacCard || showDisplaySystemCard) && (
         <section className="cards-grid">
@@ -686,11 +713,115 @@ export function App() {
               <option value={30}>Every 30s</option>
             </select>
           </div>
+
+          <div className="row">
+            <span className="label">Now Playing Widget</span>
+            <div className="segmented">
+              <button
+                aria-pressed={!settings.show_now_playing}
+                disabled={busy}
+                onClick={() => updateSetting({ show_now_playing: false })}
+              >
+                OFF
+              </button>
+              <button
+                aria-pressed={settings.show_now_playing}
+                disabled={busy}
+                onClick={() => updateSetting({ show_now_playing: true })}
+              >
+                ON
+              </button>
+            </div>
+          </div>
+
+          <div className="row">
+            <span className="label">Global Shortcuts</span>
+            <div className="segmented">
+              <button
+                aria-pressed={!settings.global_shortcuts_enabled}
+                disabled={busy}
+                onClick={() => updateSetting({ global_shortcuts_enabled: false })}
+              >
+                OFF
+              </button>
+              <button
+                aria-pressed={settings.global_shortcuts_enabled}
+                disabled={busy}
+                onClick={() => updateSetting({ global_shortcuts_enabled: true })}
+              >
+                ON
+              </button>
+            </div>
+          </div>
+
+          <div className="row">
+            <span className="label">Auto-Profile on BT</span>
+            <select
+              disabled={busy}
+              value={settings.auto_profile_ble_id ?? ""}
+              onChange={(e) =>
+                updateSetting({ auto_profile_ble_id: e.target.value ? e.target.value : null })
+              }
+            >
+              <option value="">None</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="row">
+            <span className="label">Auto-Profile on USB</span>
+            <select
+              disabled={busy}
+              value={settings.auto_profile_usb_id ?? ""}
+              onChange={(e) =>
+                updateSetting({ auto_profile_usb_id: e.target.value ? e.target.value : null })
+              }
+            >
+              <option value="">None</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="row">
+            <span className="label">Protocol Inspector (Dev)</span>
+            <div className="segmented">
+              <button
+                aria-pressed={!settings.protocol_inspector_enabled}
+                disabled={busy}
+                onClick={() => updateSetting({ protocol_inspector_enabled: false })}
+              >
+                OFF
+              </button>
+              <button
+                aria-pressed={settings.protocol_inspector_enabled}
+                disabled={busy}
+                onClick={() => updateSetting({ protocol_inspector_enabled: true })}
+              >
+                ON
+              </button>
+            </div>
+          </div>
         </div>
         <p className="muted-note">
+          {settings.global_shortcuts_enabled
+            ? `Active hotkeys: ${settings.shortcut_toggle_gain} (Toggle Gain) · ${settings.shortcut_cycle_profile} (Cycle Headphone Profile). `
+            : ""}
           BLE battery changes arrive immediately via Battery Service (0x2A19) notifications. USB sample rate &amp; bit depth are read live from the OS audio engine.
         </p>
       </article>
+
+      <DiagnosticsPanel
+        inspectorEnabled={settings.protocol_inspector_enabled}
+        onError={setError}
+      />
 
       {catalog.supported_devices.length > 0 && (
         <details className="card devices-details">
