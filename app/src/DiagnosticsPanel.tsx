@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import { ToggleSwitch } from "./ToggleSwitch";
 import type { DfuReport, TraceEntry } from "./types";
 
 interface DiagnosticsPanelProps {
   inspectorEnabled: boolean;
+  onToggleInspector: (enabled: boolean) => void;
+  busy: boolean;
   onError: (msg: string | null) => void;
 }
 
@@ -28,7 +31,12 @@ function downloadLog(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-export function DiagnosticsPanel({ inspectorEnabled, onError }: DiagnosticsPanelProps) {
+export function DiagnosticsPanel({
+  inspectorEnabled,
+  onToggleInspector,
+  busy,
+  onError,
+}: DiagnosticsPanelProps) {
   const [entries, setEntries] = useState<TraceEntry[]>([]);
   const [dfuReport, setDfuReport] = useState<DfuReport | null>(null);
   const [dfuFileName, setDfuFileName] = useState<string | null>(null);
@@ -97,26 +105,51 @@ export function DiagnosticsPanel({ inspectorEnabled, onError }: DiagnosticsPanel
 
   return (
     <>
-      {inspectorEnabled && (
-        <article className="card">
-          <div className="row wrap-row">
+      <article className="card">
+        <div className="row wrap-row">
+          <div className="setting-copy">
             <div className="brand">
               <h2>Protocol Inspector</h2>
-              <span className="pill" data-status="connected">
-                {entries.length} frames
-              </span>
+              {inspectorEnabled && (
+                <span className="pill" data-status="connected">
+                  {entries.length} frames
+                </span>
+              )}
             </div>
-            <div className="actions">
-              <button className="btn" onClick={handleExportTrace} disabled={entries.length === 0}>
-                Export Anonymized Log
-              </button>
-              <button className="btn" onClick={handleClearTrace} disabled={entries.length === 0}>
-                Clear
-              </button>
-            </div>
+            <span className="label">
+              Capture raw BLE GATT &amp; USB HID frames with anonymized export (redacts BT device name).
+            </span>
           </div>
+          <div className="actions">
+            {inspectorEnabled && (
+              <>
+                <button
+                  className="btn btn-sm"
+                  onClick={handleExportTrace}
+                  disabled={entries.length === 0}
+                >
+                  Export Log
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleClearTrace}
+                  disabled={entries.length === 0}
+                >
+                  Clear
+                </button>
+              </>
+            )}
+            <ToggleSwitch
+              label="Enable Protocol Inspector"
+              checked={inspectorEnabled}
+              disabled={busy}
+              onChange={onToggleInspector}
+            />
+          </div>
+        </div>
 
-          {entries.length === 0 ? (
+        {inspectorEnabled &&
+          (entries.length === 0 ? (
             <p className="muted-note">
               Listening for raw BLE GATT and USB HID frames. Interact with your DAC or wait for a poll tick.
             </p>
@@ -133,17 +166,13 @@ export function DiagnosticsPanel({ inspectorEnabled, onError }: DiagnosticsPanel
                 </div>
               ))}
             </div>
-          )}
-          <p className="muted-note">
-            Export automatically redacts Bluetooth custom device name payloads (`0x080101` / `0x180101`).
-          </p>
-        </article>
-      )}
+          ))}
+      </article>
 
       <details className="card devices-details">
         <summary className="devices-summary">
           <span>DFU Firmware Inspector (APPUHDR5 · Read-Only)</span>
-          <span className="label">Developer Diagnostics</span>
+          <span className="label">Developer Diagnostics ▾</span>
         </summary>
         <div className="dfu-body">
           <div className="row wrap-row">
@@ -152,7 +181,7 @@ export function DiagnosticsPanel({ inspectorEnabled, onError }: DiagnosticsPanel
             </p>
             <div className="actions">
               <button
-                className="btn"
+                className="btn btn-sm"
                 disabled={dfuBusy}
                 onClick={() => dfuInputRef.current?.click()}
               >
