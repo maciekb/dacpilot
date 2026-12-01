@@ -1,0 +1,109 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppSettings {
+    /// Automatically detect and switch between USB HID and BLE when the BTR17 mode switch changes.
+    pub auto_switch: bool,
+    /// Hide the main window to the menu bar / system tray instead of quitting on close.
+    pub close_to_tray: bool,
+    /// Live telemetry poll interval in seconds while window is visible (0 = disabled).
+    pub poll_interval_sec: u64,
+    /// Start DacPilot automatically at OS login.
+    pub autostart: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            auto_switch: true,
+            close_to_tray: true,
+            poll_interval_sec: 4,
+            autostart: false,
+        }
+    }
+}
+
+fn settings_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("settings.json"))
+}
+
+pub fn load_settings(app: &AppHandle) -> AppSettings {
+    let mut settings = settings_path(app)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .unwrap_or_default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        if let Ok(enabled) = app.autolaunch().is_enabled() {
+            settings.autostart = enabled;
+        }
+    }
+
+    settings
+}
+
+pub fn save_settings(app: &AppHandle, settings: &AppSettings) {
+    let Some(path) = settings_path(app) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let manager = app.autolaunch();
+        if enabled {
+            manager.enable().map_err(|e| e.to_string())?;
+        } else {
+            // Ignore errors if already disabled
+            let _ = manager.disable();
+        }
+        manager.is_enabled().map_err(|e| e.to_string())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, enabled);
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_and_roundtrip() {
+        let def = AppSettings::default();
+        assert!(def.auto_switch);
+        assert!(def.close_to_tray);
+        assert_eq!(def.poll_interval_sec, 4);
+        assert!(!def.autostart);
+
+        let json = serde_json::to_string(&def).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, def);
+
+        // Partial JSON fills missing fields from defaults
+        let partial: AppSettings = serde_json::from_str(r#"{"poll_interval_sec": 10}"#).unwrap();
+        assert!(partial.auto_switch);
+        assert!(partial.close_to_tray);
+        assert_eq!(partial.poll_interval_sec, 10);
+    }
+}

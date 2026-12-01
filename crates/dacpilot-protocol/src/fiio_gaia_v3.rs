@@ -175,6 +175,28 @@ pub enum DecodedField {
     Raw { cmd_id: u32, payload: Vec<u8> },
 }
 
+/// Decode BTR17 screen brightness wire value (`0x050501`): 0-based index `0..=4` → UI level `1..=5`.
+pub fn decode_brightness(raw: u8) -> u8 {
+    raw.min(4) + 1
+}
+
+/// Encode screen brightness UI level (`1..=5`) into BTR17 wire index (`0..=4`) for `0x150501`.
+pub fn encode_brightness(level: u8) -> u8 {
+    level.clamp(1, 5) - 1
+}
+
+/// Decode BTR17 `auto_screen_off_time` wire value (`0x050601`): 0-based index `0..=5` → `5..=30s` (5s step).
+pub fn decode_screen_timeout_sec(raw: u8) -> u8 {
+    raw.saturating_add(1).saturating_mul(5)
+}
+
+/// Encode screen timeout seconds (`5..=30s`) into BTR17 wire index (`0..=5`) for `0x150601`.
+pub fn encode_screen_timeout_sec(seconds: u8) -> u8 {
+    ((seconds.clamp(5, 30) + 2) / 5)
+        .saturating_sub(1)
+        .min(5)
+}
+
 pub fn decode_field(frame: &FiioGaiaFrame) -> Result<DecodedField, GaiaError> {
     let p = &frame.payload;
     let need = |n: usize| -> Result<(), GaiaError> {
@@ -241,11 +263,11 @@ pub fn decode_field(frame: &FiioGaiaFrame) -> Result<DecodedField, GaiaError> {
         }
         cmd::GET_BRIGHTNESS => {
             need(1)?;
-            Ok(DecodedField::Brightness(p[0]))
+            Ok(DecodedField::Brightness(decode_brightness(p[0])))
         }
         cmd::GET_SCREEN_TIMEOUT => {
             need(1)?;
-            Ok(DecodedField::ScreenTimeoutSec(p[0]))
+            Ok(DecodedField::ScreenTimeoutSec(decode_screen_timeout_sec(p[0])))
         }
         cmd::GET_SCREEN_ROTATION => {
             need(1)?;
@@ -327,5 +349,22 @@ mod tests {
 
         let flt = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x04, 0x01, 0x01, 0x00]).unwrap();
         assert_eq!(decode_field(&flt).unwrap(), DecodedField::DacFilter(0));
+
+        // Live BTR17 capture: brightness levels 1..=5 are 0-indexed (0..=4)
+        let br_min = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x05, 0x05, 0x01, 0x00]).unwrap();
+        assert_eq!(decode_field(&br_min).unwrap(), DecodedField::Brightness(1));
+        let br_max = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x05, 0x05, 0x01, 0x04]).unwrap();
+        assert_eq!(decode_field(&br_max).unwrap(), DecodedField::Brightness(5));
+        assert_eq!(encode_brightness(1), 0);
+        assert_eq!(encode_brightness(5), 4);
+
+        // Live BTR17 capture: screen timeout 5s..=30s is 0-indexed (0..=5 in 5s steps)
+        let timeout_min = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x05, 0x06, 0x01, 0x00]).unwrap();
+        assert_eq!(decode_field(&timeout_min).unwrap(), DecodedField::ScreenTimeoutSec(5));
+        let timeout_max = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x05, 0x06, 0x01, 0x05]).unwrap();
+        assert_eq!(decode_field(&timeout_max).unwrap(), DecodedField::ScreenTimeoutSec(30));
+        assert_eq!(encode_screen_timeout_sec(5), 0);
+        assert_eq!(encode_screen_timeout_sec(15), 2);
+        assert_eq!(encode_screen_timeout_sec(30), 5);
     }
 }

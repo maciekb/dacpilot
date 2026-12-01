@@ -67,9 +67,9 @@ fn parse_bool(s: &str) -> Result<bool, String> {
 async fn open_transport(arg: TransportArg) -> Result<ActiveTransport, Box<dyn std::error::Error>> {
     let t = match arg {
         TransportArg::Auto => ActiveTransport::connect_auto(Duration::from_secs(6)).await?,
-        TransportArg::Ble => {
-            ActiveTransport::Ble(BleBtr17Transport::connect(Duration::from_secs(6)).await?)
-        }
+        TransportArg::Ble => ActiveTransport::Ble(Box::new(
+            BleBtr17Transport::connect(Duration::from_secs(6)).await?,
+        )),
         TransportArg::Usb => ActiveTransport::Usb(UsbBtr17Transport::connect()?),
     };
     Ok(t)
@@ -95,6 +95,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(codec) = st.active_codec {
                     println!("  Active Codec:      {}", codec.label());
+                }
+                if let Some(fmt) = &st.usb_audio_format {
+                    println!("  USB Audio:         {}", fmt.compact_label());
                 }
                 if let Some(vol) = st.volume {
                     let max_v = st.volume_steps.map(|s| s.max_volume()).unwrap_or(60);

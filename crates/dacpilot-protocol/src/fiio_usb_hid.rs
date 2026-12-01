@@ -70,6 +70,10 @@ pub fn encode_set_master_gain(gain_db: f32) -> [u8; BTR17_HID_REPORT_LEN] {
     encode_set(hid_cmd::MASTER_GAIN, &[((raw >> 8) & 0xFF) as u8, (raw & 0xFF) as u8])
 }
 
+pub fn encode_set_eq_preset(preset_id: u8) -> [u8; BTR17_HID_REPORT_LEN] {
+    encode_set(hid_cmd::EQ_PRESET, &[preset_id])
+}
+
 pub fn encode_save_to_dac() -> [u8; BTR17_HID_REPORT_LEN] {
     encode_set(hid_cmd::SAVE_TO_DAC, &[0xA1])
 }
@@ -159,5 +163,15 @@ mod tests {
         assert_eq!(pkt[0], 0x07);
         assert_eq!(&pkt[1..7], &[0xAA, 0x0A, 0x00, 0x00, 21, 8]);
         assert_eq!(decode_input_report(&pkt), Some(UsbHidEvent::Band(band)));
+
+        let set_preset = encode_set_eq_preset(160);
+        assert_eq!(
+            &set_preset[..10],
+            &[0x07, 0xAA, 0x0A, 0x00, 0x00, 22, 1, 160, 0x00, 0xEE]
+        );
+        assert_eq!(
+            decode_input_report(&set_preset),
+            Some(UsbHidEvent::EqPreset(160))
+        );
     }
 }

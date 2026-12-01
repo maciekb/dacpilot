@@ -1,21 +1,15 @@
+mod manager;
+mod settings;
+mod tray;
+
 use std::sync::Arc;
-use std::time::Duration;
 
-use dacpilot_protocol::{
-    DeviceState, GainLevel, PeqBand, ScreenRotation, UacMode, VolumeSteps, BTR17_DAC_FILTERS,
-    BTR17_EQ_PRESETS,
-};
-use dacpilot_transport::{ActiveTransport, BleBtr17Transport, UsbBtr17Transport};
+use dacpilot_protocol::{DeviceState, PeqBand, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS};
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
-use tokio::sync::Mutex;
 
-struct AppState {
-    transport: Mutex<Option<ActiveTransport>>,
-    device_state: Mutex<DeviceState>,
-}
+use crate::manager::AppState;
+use crate::settings::AppSettings;
 
 #[derive(Serialize)]
 struct StaticCatalog {
@@ -32,310 +26,234 @@ fn get_catalog() -> StaticCatalog {
 }
 
 #[tauri::command]
+async fn get_state(state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
+    Ok(state.get_state().await)
+}
+
+#[tauri::command]
+async fn get_app_settings(state: State<'_, Arc<AppState>>) -> Result<AppSettings, String> {
+    Ok(state.get_settings().await)
+}
+
+#[tauri::command]
+async fn set_app_settings(
+    settings: AppSettings,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppSettings, String> {
+    state.update_settings(&app, settings).await
+}
+
+#[tauri::command]
 async fn connect_device(
     mode: String,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let t = match mode.as_str() {
-        "ble" => ActiveTransport::Ble(
-            BleBtr17Transport::connect(Duration::from_secs(6))
-                .await
-                .map_err(|e| e.to_string())?,
-        ),
-        "usb" => ActiveTransport::Usb(UsbBtr17Transport::connect().map_err(|e| e.to_string())?),
-        _ => ActiveTransport::connect_auto(Duration::from_secs(6))
-            .await
-            .map_err(|e| e.to_string())?,
-    };
-
-    let snapshot = t.read_full_state().await.map_err(|e| e.to_string())?;
-    *state.transport.lock().await = Some(t);
-    *state.device_state.lock().await = snapshot.clone();
-    Ok(snapshot)
+    state.connect_mode(&app, &mode).await
 }
 
 #[tauri::command]
-async fn disconnect_device(state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let prev = state.transport.lock().await.take();
-    if let Some(ActiveTransport::Ble(b)) = prev {
-        let _ = b.disconnect().await;
-    }
-    let empty = DeviceState::default();
-    *state.device_state.lock().await = empty.clone();
-    Ok(empty)
+async fn disconnect_device(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.disconnect_manual(&app).await
 }
 
 #[tauri::command]
-async fn refresh_state(state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let Some(t) = guard.as_ref() else {
-        return Ok(DeviceState::default());
-    };
-    let snapshot = t.read_full_state().await.map_err(|e| e.to_string())?;
-    *state.device_state.lock().await = snapshot.clone();
-    Ok(snapshot)
+async fn refresh_state(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.refresh_full(&app).await
 }
 
 #[tauri::command]
-async fn set_volume(value: u8, state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_volume(value).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.volume = Some(value);
-    Ok(ds.clone())
+async fn set_volume(
+    value: u8,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.set_volume(&app, value).await
 }
 
 #[tauri::command]
-async fn set_gain(high: bool, state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    let g = if high { GainLevel::High } else { GainLevel::Low };
-    t.set_gain(g).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.gain = Some(g);
-    Ok(ds.clone())
+async fn set_gain(
+    high: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.set_gain(&app, high).await
 }
 
 #[tauri::command]
-async fn set_dac_filter(id: u8, state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_dac_filter(id).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.dac_filter = Some(id);
-    Ok(ds.clone())
+async fn set_dac_filter(
+    id: u8,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.set_dac_filter(&app, id).await
 }
 
 #[tauri::command]
 async fn set_eq_enabled(
     enabled: bool,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_eq_enabled(enabled).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.eq_enabled = Some(enabled);
-    Ok(ds.clone())
+    state.set_eq_enabled(&app, enabled).await
 }
 
 #[tauri::command]
-async fn set_eq_preset(id: u8, state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_eq_preset(id).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.eq_preset = Some(id);
-    Ok(ds.clone())
+async fn set_eq_preset(
+    id: u8,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.set_eq_preset(&app, id).await
 }
 
 #[tauri::command]
-async fn set_brightness(level: u8, state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_brightness(level).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.brightness = Some(level);
-    Ok(ds.clone())
+async fn set_brightness(
+    level: u8,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.set_brightness(&app, level).await
 }
 
 #[tauri::command]
 async fn set_screen_timeout(
     seconds: u8,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_screen_timeout(seconds)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.screen_timeout_sec = Some(seconds);
-    Ok(ds.clone())
+    state.set_screen_timeout(&app, seconds).await
 }
 
 #[tauri::command]
 async fn set_screen_rotation(
     code: u8,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    let rot = ScreenRotation::try_from(code).map_err(|_| "Invalid rotation")?;
-    t.set_screen_rotation(rot)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.screen_rotation = Some(rot);
-    Ok(ds.clone())
+    state.set_screen_rotation(&app, code).await
 }
 
 #[tauri::command]
 async fn set_charge_protection(
     enabled: bool,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_charge_protection(enabled)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.charge_protection = Some(enabled);
-    Ok(ds.clone())
+    state.set_charge_protection(&app, enabled).await
 }
 
 #[tauri::command]
 async fn set_car_mode(
     enabled: bool,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_car_mode(enabled).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.car_mode = Some(enabled);
-    Ok(ds.clone())
+    state.set_car_mode(&app, enabled).await
 }
 
 #[tauri::command]
-async fn set_uac_mode(uac2: bool, state: State<'_, Arc<AppState>>) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    let m = if uac2 { UacMode::Uac2 } else { UacMode::Uac1 };
-    t.set_uac_mode(m).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.uac_mode = Some(m);
-    Ok(ds.clone())
+async fn set_uac_mode(
+    uac2: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceState, String> {
+    state.set_uac_mode(&app, uac2).await
 }
 
 #[tauri::command]
 async fn set_bt_multipoint(
     enabled: bool,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_bt_multipoint(enabled)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.bt_multipoint = Some(enabled);
-    Ok(ds.clone())
+    state.set_bt_multipoint(&app, enabled).await
 }
 
 #[tauri::command]
 async fn set_idle_power_off(
     minutes: u8,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_idle_power_off(minutes)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.idle_power_off_min = Some(minutes);
-    Ok(ds.clone())
+    state.set_idle_power_off(&app, minutes).await
 }
 
 #[tauri::command]
 async fn set_volume_steps(
     steps120: bool,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    let s = if steps120 {
-        VolumeSteps::Steps120
-    } else {
-        VolumeSteps::Steps60
-    };
-    t.set_volume_steps(s).await.map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.volume_steps = Some(s);
-    Ok(ds.clone())
+    state.set_volume_steps(&app, steps120).await
 }
 
 #[tauri::command]
 async fn set_usb_peq_band(
     band: PeqBand,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_usb_peq_band(&band).map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    if let Some(existing) = ds.peq_bands.iter_mut().find(|b| b.index == band.index) {
-        *existing = band;
-    } else {
-        ds.peq_bands.push(band);
-    }
-    Ok(ds.clone())
+    state.set_usb_peq_band(&app, band).await
 }
 
 #[tauri::command]
 async fn set_usb_master_gain(
     gain_db: f32,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DeviceState, String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.set_usb_master_gain(gain_db).map_err(|e| e.to_string())?;
-    let mut ds = state.device_state.lock().await;
-    ds.master_gain_db = Some(gain_db);
-    Ok(ds.clone())
+    state.set_usb_master_gain(&app, gain_db).await
 }
 
 #[tauri::command]
 async fn save_usb_peq(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let guard = state.transport.lock().await;
-    let t = guard.as_ref().ok_or("Not connected")?;
-    t.save_usb_peq().map_err(|e| e.to_string())
-}
-
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_i = MenuItem::with_id(app, "show", "Open DacPilot", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
-
-    let mut builder = TrayIconBuilder::new()
-        .menu(&menu)
-        .tooltip("DacPilot — DAC/AMP Controller")
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        });
-
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    let _ = builder.build(app)?;
-    Ok(())
+    state.save_usb_peq().await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = Arc::new(AppState {
-        transport: Mutex::new(None),
-        device_state: Mutex::new(DeviceState::default()),
-    });
+    let mut builder = tauri::Builder::default();
 
-    tauri::Builder::default()
-        .manage(app_state)
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ));
+    }
+
+    builder
         .setup(|app| {
-            let _ = setup_tray(app.handle());
+            let handle = app.handle();
+            let (app_state, watch_rx) =
+                tauri::async_runtime::block_on(async { AppState::init_from_disk(handle) });
+            app.manage(Arc::clone(&app_state));
+            let _ = tray::setup_tray(handle, Arc::clone(&app_state));
+            app_state.start_background_tasks(handle.clone(), watch_rx);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<Arc<AppState>>();
+                if state.close_to_tray_enabled() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_catalog,
+            get_state,
+            get_app_settings,
+            set_app_settings,
             connect_device,
             disconnect_device,
             refresh_state,
