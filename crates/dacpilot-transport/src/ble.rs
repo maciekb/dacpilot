@@ -7,7 +7,9 @@ use btleplug::api::{
 use btleplug::platform::{Manager, Peripheral};
 use dacpilot_protocol::device::*;
 use dacpilot_protocol::fiio_gaia_v3::{
-    self, cmd, decode_ble_response, decode_field, encode_ble_request, DecodedField, FiioGaiaFrame,
+    self, cmd, decode_ble_peq_band, decode_ble_response, decode_device_name_frames, decode_field,
+    encode_ble_peq_band, encode_ble_request, encode_channel_balance, encode_device_name,
+    encode_distortion_comp, encode_master_gain_db, DecodedField, FiioGaiaFrame,
     BATTERY_LEVEL_CHAR_UUID, BTR17_BROADCAST_CODE, FIIO_BLE_COMPANY_ID, GAIA_BLE_COMMAND_UUID,
     GAIA_BLE_RESPONSE_UUID,
 };
@@ -309,6 +311,53 @@ impl BleBtr17Transport {
             .map_err(|_| TransportError::Timeout(cmd_id))?
     }
 
+    /// Send a BLE GAIA v3 request and collect all matching response frames arriving within `collect_window`.
+    /// Used for multi-frame / batch GET responses (`GET_DEVICE_NAME`, `GET_EQ_BAND`, `GET_EQ_NAME`).
+    pub async fn request_multi(
+        &self,
+        cmd_id: u32,
+        payload: &[u8],
+        first_timeout: Duration,
+        idle_gap: Duration,
+        max_frames: usize,
+    ) -> Result<Vec<FiioGaiaFrame>, TransportError> {
+        let _guard = self.io_lock.lock().await;
+        let mut rx = self.rx_tx.subscribe();
+        let pkt = encode_ble_request(cmd_id, payload);
+
+        self.peripheral
+            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))?;
+
+        let mut frames = Vec::new();
+        let mut wait_dur = first_timeout;
+
+        while frames.len() < max_frames {
+            match timeout(wait_dur, rx.recv()).await {
+                Ok(Ok(raw)) => {
+                    if let Ok(frame) = decode_ble_response(&raw) {
+                        if frame.cmd_id == cmd_id {
+                            frames.push(frame);
+                            wait_dur = idle_gap;
+                        }
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err(TransportError::Ble("BLE notification stream closed".into()));
+                }
+                Err(_) => break,
+            }
+        }
+
+        if frames.is_empty() {
+            Err(TransportError::Timeout(cmd_id))
+        } else {
+            Ok(frames)
+        }
+    }
+
     pub async fn read_standard_battery(&self) -> Option<u8> {
         let ch = self.bat_char.as_ref()?;
         self.peripheral
@@ -332,21 +381,34 @@ impl BleBtr17Transport {
             cmd::GET_BATTERY,
             cmd::GET_ACTIVE_CODEC,
             cmd::GET_VOLUME,
+            cmd::GET_CALL_VOLUME,
+            cmd::GET_TIP_VOLUME,
             cmd::GET_VOLUME_STEPS,
             cmd::GET_VOLUME_LIMIT,
+            cmd::GET_CHANNEL_BALANCE,
             cmd::GET_GAIN,
             cmd::GET_DAC_FILTER,
+            cmd::GET_DISTORTION_COMP,
             cmd::GET_EQ_SWITCH,
             cmd::GET_EQ_PRESET,
+            cmd::GET_EQ_MASTER_GAIN,
             cmd::GET_BRIGHTNESS,
             cmd::GET_SCREEN_TIMEOUT,
+            cmd::GET_WAKE_SCREEN,
             cmd::GET_SCREEN_ROTATION,
             cmd::GET_CHARGE_PROTECTION,
             cmd::GET_CAR_MODE,
             cmd::GET_UAC_MODE,
             cmd::GET_BT_MULTIPOINT,
             cmd::GET_IDLE_POWER_OFF,
+            cmd::GET_LOCKSCREEN_BUTTONS,
+            cmd::GET_PREV_SINGLE,
+            cmd::GET_PREV_DOUBLE,
+            cmd::GET_NEXT_SINGLE,
+            cmd::GET_NEXT_DOUBLE,
+            cmd::GET_WHEEL_DOUBLE,
             cmd::GET_BT_CODECS_MASK,
+            cmd::GET_BT_CODECS_SUPPORTED,
         ];
 
         for q in queries {
@@ -355,13 +417,60 @@ impl BleBtr17Transport {
                     apply_decoded_field(&mut st, field);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        if let Ok(name_frames) = self
+            .request_multi(
+                cmd::GET_DEVICE_NAME,
+                &[],
+                Duration::from_millis(600),
+                Duration::from_millis(120),
+                6,
+            )
+            .await
+        {
+            st.device_name = decode_device_name_frames(&name_frames);
+        }
+
+        if let Ok(bands) = self.read_peq_bands().await {
+            st.peq_bands = bands;
         }
 
         if st.battery_percent.is_none() {
             st.battery_percent = self.read_standard_battery().await;
         }
         Ok(st)
+    }
+
+    /// Read all 10 PEQ bands for the currently active Bluetooth EQ preset (`GET_EQ_BAND [0, 10]`).
+    pub async fn read_peq_bands(&self) -> Result<Vec<PeqBand>, TransportError> {
+        let frames = self
+            .request_multi(
+                cmd::GET_EQ_BAND,
+                &[0, 10],
+                Duration::from_millis(800),
+                Duration::from_millis(150),
+                12,
+            )
+            .await?;
+        let mut bands: Vec<PeqBand> = frames
+            .iter()
+            .filter_map(|f| decode_ble_peq_band(&f.payload).ok())
+            .collect();
+        bands.sort_by_key(|b| b.index);
+        bands.dedup_by_key(|b| b.index);
+        Ok(bands)
+    }
+
+    /// Read BLE PEQ master gain (`GET_EQ_MASTER_GAIN 0x030E01`).
+    pub async fn read_master_gain_db(&self) -> Result<f32, TransportError> {
+        let frame = self.request(cmd::GET_EQ_MASTER_GAIN, &[]).await?;
+        if let Ok(DecodedField::EqMasterGainDb(db)) = decode_field(&frame) {
+            Ok(db)
+        } else {
+            Err(TransportError::Ble("invalid master gain response".into()))
+        }
     }
 
     /// Lightweight live telemetry poll: always refreshes core audio fields (codec, volume,
@@ -508,6 +617,108 @@ impl BleBtr17Transport {
             .await
     }
 
+    pub async fn set_call_volume(&self, vol: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_CALL_VOLUME, vol.min(120)).await
+    }
+
+    pub async fn set_tip_volume(&self, vol: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_TIP_VOLUME, vol.min(120)).await
+    }
+
+    pub async fn set_channel_balance(&self, db: i8) -> Result<(), TransportError> {
+        let payload = encode_channel_balance(db);
+        let _ = self.request(cmd::SET_CHANNEL_BALANCE, &payload).await?;
+        Ok(())
+    }
+
+    pub async fn set_distortion_comp(&self, h2: u8, h3: u8) -> Result<(), TransportError> {
+        let payload = encode_distortion_comp(h2, h3);
+        let _ = self.request(cmd::SET_DISTORTION_COMP, &payload).await?;
+        Ok(())
+    }
+
+    pub async fn set_peq_band(&self, band: &PeqBand) -> Result<(), TransportError> {
+        let payload = encode_ble_peq_band(band);
+        let _ = self.request(cmd::SET_EQ_BAND, &payload).await?;
+        Ok(())
+    }
+
+    pub async fn set_master_gain(&self, gain_db: f32) -> Result<(), TransportError> {
+        let payload = encode_master_gain_db(gain_db);
+        let _ = self.request(cmd::SET_EQ_MASTER_GAIN, &payload).await?;
+        Ok(())
+    }
+
+    pub async fn reset_eq(&self) -> Result<(), TransportError> {
+        let _ = self.request(cmd::RESET_EQ, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn set_bt_codecs_mask(&self, mask: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_BT_CODECS_MASK, mask).await
+    }
+
+    pub async fn set_wake_screen_power_only(&self, power_only: bool) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_WAKE_SCREEN, u8::from(power_only)).await
+    }
+
+    pub async fn set_lockscreen_buttons(&self, enabled: bool) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_LOCKSCREEN_BUTTONS, u8::from(enabled))
+            .await
+    }
+
+    pub async fn set_prev_single_action(&self, action: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_PREV_SINGLE, action).await
+    }
+
+    pub async fn set_prev_double_action(&self, action: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_PREV_DOUBLE, action).await
+    }
+
+    pub async fn set_next_single_action(&self, action: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_NEXT_SINGLE, action).await
+    }
+
+    pub async fn set_next_double_action(&self, action: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_NEXT_DOUBLE, action).await
+    }
+
+    pub async fn set_wheel_double_action(&self, action: u8) -> Result<(), TransportError> {
+        self.set_u8(cmd::SET_WHEEL_DOUBLE, action).await
+    }
+
+    pub async fn set_device_name(&self, name: &str) -> Result<(), TransportError> {
+        let bytes = encode_device_name(name);
+        if bytes.is_empty() {
+            return Err(TransportError::Ble("Device name cannot be empty".into()));
+        }
+        let _ = self.request(cmd::SET_DEVICE_NAME, &bytes).await?;
+        Ok(())
+    }
+
+    /// Send an executable action command (e.g. POWER_OFF, CLEAR_PAIRING, FACTORY_RESET)
+    /// without failing if the device disconnects immediately before replying.
+    async fn send_action_best_effort(&self, cmd_id: u32) -> Result<(), TransportError> {
+        let _guard = self.io_lock.lock().await;
+        let pkt = encode_ble_request(cmd_id, &[]);
+        self.peripheral
+            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))
+    }
+
+    pub async fn power_off(&self) -> Result<(), TransportError> {
+        self.send_action_best_effort(cmd::POWER_OFF).await
+    }
+
+    pub async fn clear_pairing(&self) -> Result<(), TransportError> {
+        self.send_action_best_effort(cmd::CLEAR_PAIRING).await
+    }
+
+    pub async fn factory_reset(&self) -> Result<(), TransportError> {
+        self.send_action_best_effort(cmd::FACTORY_RESET).await
+    }
+
     pub fn format_gaia_v3_cmd_hex(cmd_id: u32, payload: &[u8]) -> String {
         fiio_gaia_v3::encode_ble_request(cmd_id, payload)
             .iter()
@@ -523,21 +734,44 @@ fn apply_decoded_field(st: &mut DeviceState, field: DecodedField) {
         DecodedField::BatteryPercent(v) => st.battery_percent = Some(v),
         DecodedField::ActiveCodec(v) => st.active_codec = Some(v),
         DecodedField::Volume(v) => st.volume = Some(v),
+        DecodedField::CallVolume(v) => st.call_volume = Some(v),
+        DecodedField::TipVolume(v) => st.tip_volume = Some(v),
         DecodedField::VolumeLimit(v) => st.volume_limit = Some(v),
+        DecodedField::ChannelBalanceDb(v) => st.channel_balance_db = Some(v),
         DecodedField::VolumeSteps(v) => st.volume_steps = Some(v),
         DecodedField::Gain(v) => st.gain = Some(v),
         DecodedField::DacFilter(v) => st.dac_filter = Some(v),
+        DecodedField::DistortionComp { h2, h3 } => {
+            st.distortion_h2 = Some(h2);
+            st.distortion_h3 = Some(h3);
+        }
         DecodedField::EqEnabled(v) => st.eq_enabled = Some(v),
         DecodedField::EqPreset(v) => st.eq_preset = Some(v),
+        DecodedField::EqMasterGainDb(v) => st.master_gain_db = Some(v),
+        DecodedField::EqBand(band) => {
+            if let Some(existing) = st.peq_bands.iter_mut().find(|b| b.index == band.index) {
+                *existing = band;
+            } else {
+                st.peq_bands.push(band);
+            }
+        }
         DecodedField::Brightness(v) => st.brightness = Some(v),
         DecodedField::ScreenTimeoutSec(v) => st.screen_timeout_sec = Some(v),
+        DecodedField::WakeScreenPowerOnly(v) => st.wake_screen_power_only = Some(v),
         DecodedField::ScreenRotation(v) => st.screen_rotation = Some(v),
         DecodedField::IdlePowerOffMin(v) => st.idle_power_off_min = Some(v),
+        DecodedField::LockscreenButtons(v) => st.lockscreen_buttons = Some(v),
+        DecodedField::PrevSingleAction(v) => st.prev_single_action = Some(v),
+        DecodedField::PrevDoubleAction(v) => st.prev_double_action = Some(v),
+        DecodedField::NextSingleAction(v) => st.next_single_action = Some(v),
+        DecodedField::NextDoubleAction(v) => st.next_double_action = Some(v),
+        DecodedField::WheelDoubleAction(v) => st.wheel_double_action = Some(v),
         DecodedField::ChargeProtection(v) => st.charge_protection = Some(v),
         DecodedField::CarMode(v) => st.car_mode = Some(v),
         DecodedField::UacMode(v) => st.uac_mode = Some(v),
         DecodedField::BtMultipoint(v) => st.bt_multipoint = Some(v),
         DecodedField::BtCodecsMask(v) => st.bt_codecs_mask = Some(v),
+        DecodedField::BtCodecsSupportedMask(v) => st.bt_codecs_supported_mask = Some(v),
         DecodedField::Raw { .. } => {}
     }
 }

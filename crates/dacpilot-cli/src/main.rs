@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use dacpilot_protocol::fiio_gaia_v3::cmd;
 use dacpilot_protocol::{
     GainLevel, ScreenRotation, UacMode, VolumeSteps, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
 };
@@ -54,6 +55,8 @@ enum Commands {
     Rotation { degrees: u16 },
     /// Set volume steps (60 | 120)
     VolumeSteps { steps: u8 },
+    /// Read-only hex dump of documented BLE GET commands (diagnostics)
+    InspectBle,
 }
 
 fn parse_bool(s: &str) -> Result<bool, String> {
@@ -87,6 +90,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 println!("=== {} ({:?}) ===", st.model, st.transport.unwrap());
+                if let Some(name) = &st.device_name {
+                    println!("  Device Name:       {name}");
+                }
                 if let Some(fw) = &st.firmware_version {
                     println!("  Firmware:          v{fw}");
                 }
@@ -105,6 +111,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(lim) = st.volume_limit {
                     println!("  Volume Limit:      {lim}");
+                }
+                if let Some(bal) = st.channel_balance_db {
+                    println!("  Channel Balance:   {bal:+} dB");
+                }
+                if let (Some(h2), Some(h3)) = (st.distortion_h2, st.distortion_h3) {
+                    println!("  Distortion Comp:   H2={h2}, H3={h3}");
                 }
                 if let Some(gain) = st.gain {
                     println!("  Gain:              {gain:?}");
@@ -150,10 +162,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Idle Power-Off:    {ipo} min");
                 }
                 if let Some(mg) = st.master_gain_db {
-                    println!("  USB Master Gain:   {mg:+.1} dB");
+                    println!("  PEQ Master Gain:   {mg:+.1} dB");
                 }
                 if !st.peq_bands.is_empty() {
-                    println!("  USB PEQ Bands:     {}", st.peq_bands.len());
+                    println!("  PEQ Bands:         {}", st.peq_bands.len());
                     for b in &st.peq_bands {
                         println!(
                             "    [{:2}] {:5} Hz | {:+5.1} dB | Q={:.2} | {:?}",
@@ -231,6 +243,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             transport.set_volume_steps(s).await?;
             println!("Volume steps set to {s:?}");
+        }
+        Commands::InspectBle => {
+            let ActiveTransport::Ble(ble) = &transport else {
+                return Err("inspect-ble requires BLE transport (--transport ble)".into());
+            };
+            let probes: &[(&str, u32, &[u8])] = &[
+                ("GET_CALL_VOLUME", cmd::GET_CALL_VOLUME, &[]),
+                ("GET_TIP_VOLUME", cmd::GET_TIP_VOLUME, &[]),
+                ("GET_CHANNEL_BALANCE", cmd::GET_CHANNEL_BALANCE, &[]),
+                ("GET_DISTORTION_COMP", cmd::GET_DISTORTION_COMP, &[]),
+                ("GET_WAKE_SCREEN", cmd::GET_WAKE_SCREEN, &[]),
+                ("GET_LOCKSCREEN_BUTTONS", cmd::GET_LOCKSCREEN_BUTTONS, &[]),
+                ("GET_PREV_SINGLE", cmd::GET_PREV_SINGLE, &[]),
+                ("GET_PREV_DOUBLE", cmd::GET_PREV_DOUBLE, &[]),
+                ("GET_NEXT_SINGLE", cmd::GET_NEXT_SINGLE, &[]),
+                ("GET_NEXT_DOUBLE", cmd::GET_NEXT_DOUBLE, &[]),
+                ("GET_WHEEL_DOUBLE", cmd::GET_WHEEL_DOUBLE, &[]),
+                ("GET_DEVICE_NAME", cmd::GET_DEVICE_NAME, &[]),
+                ("GET_BT_CODECS_SUPPORTED", cmd::GET_BT_CODECS_SUPPORTED, &[]),
+                ("GET_EQ_MASTER_GAIN []", cmd::GET_EQ_MASTER_GAIN, &[]),
+            ];
+            for (label, id, payload) in probes {
+                match ble.request(*id, payload).await {
+                    Ok(frame) => {
+                        let hex = frame
+                            .payload
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        println!("{label:28} (0x{id:06x}) -> len={:2} | {hex}", frame.payload.len());
+                    }
+                    Err(e) => {
+                        println!("{label:28} (0x{id:06x}) -> ERR: {e}");
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let multi_probes: &[(&str, u32, &[u8])] = &[
+                ("GET_DEVICE_NAME []", cmd::GET_DEVICE_NAME, &[]),
+                ("GET_EQ_BAND [0, 10]", cmd::GET_EQ_BAND, &[0, 10]),
+                ("GET_EQ_NAME [0, 10]", cmd::GET_EQ_NAME, &[0, 10]),
+                ("GET_EQ_NAME [160, 10]", cmd::GET_EQ_NAME, &[160, 10]),
+                ("GET_EQ_NAME [0, 1]", cmd::GET_EQ_NAME, &[0, 1]),
+            ];
+            for (label, id, payload) in multi_probes {
+                match ble
+                    .request_multi(
+                        *id,
+                        payload,
+                        Duration::from_millis(900),
+                        Duration::from_millis(180),
+                        16,
+                    )
+                    .await
+                {
+                    Ok(frames) => {
+                        println!("{label:28} (0x{id:06x}) -> {} frames:", frames.len());
+                        for (i, f) in frames.iter().enumerate() {
+                            let hex = f
+                                .payload
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            println!("    [{i:2}] len={:2} | {hex}", f.payload.len());
+                        }
+                    }
+                    Err(e) => println!("{label:28} (0x{id:06x}) -> ERR: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
         }
     }
 

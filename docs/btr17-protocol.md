@@ -139,9 +139,9 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 |---|---|---|---|
 | Włącznik EQ (`eqSwitch`) | `0x030101` | `0x130101` | `0`: OFF, `1`: ON |
 | Aktywny preset (`eqPreset`) | `0x030401` | `0x130401` | ID z `eqMap` (`0..6`, `160..169`, `240`) |
-| Nazwa presetu (`editEqName`) | `0x030c01` | `0x130c01` | Obsługuje tryb batch |
-| Pasma PEQ (`eqBand`) | `0x030d01` | `0x130d01` | Obsługuje tryb batch (format payloadu pasm do potwierdzenia odczytem read-only) |
-| Master Gain (`masterGain`) | `0x030e01` | `0x130e01` | Globalne wzmocnienie PEQ |
+| Nazwa presetu (`editEqName`) | `0x030c01` | `0x130c01` | Na BTR17 FW v1.28 `GET` zwraca timeout dla `[0,10]`/`[160,10]` |
+| Pasma PEQ (`eqBand`) | `0x030d01` | `0x130d01` | Zweryfikowane na żywo: `GET` z `[start, count]` (np. `[0, 10]`) zwraca 10 ramek po 9 B: `[seq, band_idx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]` (`05 05 00 00 03 e8 00 47 00` = 1000 Hz, 0.0 dB, Q=0.71, PK) |
+| Master Gain (`masterGain`) | `0x030e01` | `0x130e01` | Zweryfikowane na żywo: 2 B `i16 BE` (`dB × 10`, np. `00 00` = `0.0 dB`) |
 | Reset EQ (`eqResetCmd`) | — | `0x130f01` | Reset bieżącego presetu |
 
 ### 3.4. Ekran, zasilanie, przyciski i BT/USB
