@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import { PeqEditor } from "./PeqEditor";
 import { App } from "./App";
 import type { DacClient } from "./dacClient";
 import {
@@ -364,5 +365,85 @@ describe("App over DacClient seam", () => {
     expect(screen.getByRole("tab", { name: "Device" })).toBeTruthy();
     expect(screen.getByLabelText("DAC Filter")).toBeTruthy();
     expect(screen.getByLabelText("USB PEQ Preset")).toBeTruthy();
+  });
+});
+
+describe("PEQ edits on USB", () => {
+  function editor() {
+    const state: DeviceState = {
+      ...EMPTY_STATE, connected: true, transport: "usb_hid", eq_preset: 160,
+      capabilities: makeUsbCapabilities(), peq_bands: makeTestCatalog().default_flat_bands,
+    };
+    const client = new FakeDacClient(state);
+    const onError = vi.fn();
+    const props = {
+      client, catalog: client.catalog, profiles: [], busy: false, state,
+      onStateChange: vi.fn(), onLocalPatch: vi.fn(), onProfilesChange: vi.fn(), onError,
+      runCmd: async <T,>(fn: () => Promise<T>) => {
+        try { await fn(); } catch (error) { onError(String(error)); }
+      },
+    };
+    const screen = render(<PeqEditor {...props} />);
+    return { client, props, screen };
+  }
+
+  it("waits for the edited preamp to be acknowledged before saving", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = editor();
+      let acknowledge!: () => void;
+      const response = new Promise<void>((resolve) => { acknowledge = resolve; });
+      const execute = vi.spyOn(client, "executeCommand").mockImplementation(async (command) => {
+        if (command.type === "set_master_gain") await response;
+        return client.state;
+      });
+      fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-3" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save to DAC" }));
+      await act(async () => {});
+      expect(execute.mock.calls.map(([command]) => command)).toEqual([{ type: "set_master_gain", gain_db: -3 }]);
+      await act(async () => { acknowledge(); });
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(execute.mock.calls.map(([command]) => command.type)).toEqual(["set_master_gain", "save_usb_peq"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("saves the latest edit to each band once", async () => {
+    const { client } = editor();
+    fireEvent.click(screen.getByRole("button", { name: "All 10 Bands" }));
+    const first = screen.getByLabelText("Band 1 filter type");
+    fireEvent.change(first, { target: { value: "lsc" } });
+    fireEvent.change(screen.getByLabelText("Band 2 filter type"), { target: { value: "lsc" } });
+    fireEvent.change(first, { target: { value: "hsc" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to DAC" }));
+    await act(async () => {});
+    expect(client.commands).toEqual([
+      { type: "set_peq_band", band: { ...client.catalog.default_flat_bands[0], filter_type: "hsc" } },
+      { type: "set_peq_band", band: { ...client.catalog.default_flat_bands[1], filter_type: "lsc" } },
+      { type: "save_usb_peq" },
+    ]);
+  });
+
+  it("reports failed edits, then retries them before changing the preset", async () => {
+    const { client, props } = editor();
+    const execute = vi.spyOn(client, "executeCommand").mockRejectedValueOnce(new Error("USB write failed"));
+    fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to DAC" }));
+    await act(async () => {});
+    expect(props.onError).toHaveBeenCalledWith("Error: USB write failed");
+    expect(execute).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText("USB PEQ Preset"), { target: { value: "240" } });
+    await act(async () => {});
+    expect(execute.mock.calls.map(([command]) => command.type)).toEqual(["set_master_gain", "set_master_gain", "set_eq_preset"]);
+  });
+
+  it("discards unsent edits when another device opens the same preset", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, props, screen: view } = editor();
+      fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-3" } });
+      view.rerender(<PeqEditor {...props} state={{ ...props.state, session_generation: 2 }} />);
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      expect(client.commands).toEqual([]);
+    } finally { vi.useRealTimers(); }
   });
 });

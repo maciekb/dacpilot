@@ -1,4 +1,6 @@
 pub mod ble;
+mod hybrid;
+pub use hybrid::{execute_hybrid, DeviceIdentity};
 pub mod now_playing;
 pub mod os_audio;
 pub mod trace;
@@ -59,6 +61,13 @@ impl ActiveTransport {
         }
     }
 
+    pub fn identity(&self) -> Option<&DeviceIdentity> {
+        match self {
+            Self::Usb(usb) | Self::Hybrid { usb, .. } => usb.companion_identity(),
+            Self::Ble(ble) => ble.identity(),
+        }
+    }
+
     pub fn driver(&self) -> &'static dyn DeviceDriver {
         match self {
             Self::Ble(b) => b.driver(),
@@ -90,8 +99,9 @@ impl ActiveTransport {
     /// Connect USB HID and also link a concurrent BLE GATT control side-channel when supported.
     pub async fn connect_hybrid(ble_scan_timeout: Duration) -> Result<Self, TransportError> {
         let usb = UsbBtr17Transport::connect()?;
-        if usb.capabilities().benefits_from_ble_companion() {
-            if let Ok(ble) = BleBtr17Transport::connect(ble_scan_timeout).await {
+        if let Some(identity) = usb.companion_identity() {
+            if let Ok(ble) = BleBtr17Transport::connect_companion(ble_scan_timeout, identity).await
+            {
                 return Ok(Self::Hybrid {
                     usb,
                     ble: Box::new(ble),
@@ -161,11 +171,12 @@ impl ActiveTransport {
             Self::Ble(b) => b.execute(command).await,
             Self::Usb(u) => u.execute(command),
             Self::Hybrid { usb, ble } => {
-                if command.is_peq_command() {
-                    usb.execute(command)
-                } else {
-                    ble.execute(command).await
-                }
+                execute_hybrid(
+                    command,
+                    async { usb.execute(command) },
+                    ble.execute(command),
+                )
+                .await
             }
         }
     }

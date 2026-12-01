@@ -7,7 +7,7 @@ DacPilot monitors and controls USB and Bluetooth DAC/AMP hardware from a desktop
 ### Hardware & Protocol
 
 **Device**:
-A physical DAC/AMP unit that can communicate with the host over one or more **Transports**.
+A physical DAC/AMP unit that can communicate with the host over one or more **Transports**. USB and BLE can operate together when both identify the same unit.
 _Avoid_: Hardware, dongle, peripheral
 
 **Transport**:

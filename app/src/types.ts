@@ -153,6 +153,7 @@ export interface ButtonMappingCatalog {
 }
 
 export interface DeviceState {
+  session_generation?: number;
   connected: boolean;
   stale: boolean;
   driver_id: string | null;

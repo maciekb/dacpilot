@@ -115,7 +115,7 @@ Choose how the CLI opens a connection. See [USB and BLE](../learn.md#usb-and-ble
 | `auto` (default) | Try USB HID first and fall back to BLE. |
 | `ble` | Connect over BLE. |
 | `usb` | Connect over USB HID. |
-| `hybrid` | Open USB HID and try to add BLE on Devices that benefit from it. Keep USB if BLE is unavailable. |
+| `hybrid` | Open USB HID and add BLE controls on supported Devices when both transports report the same Driver and serial number. Keep USB if BLE is unavailable or the match is ambiguous or missing. |
 
 ### `--json`
 

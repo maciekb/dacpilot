@@ -16,6 +16,11 @@ import type {
 
 export type ConnectMode = "auto" | "ble" | "usb";
 
+export interface PeqTarget {
+  generation: number;
+  preset: number | null;
+}
+
 /**
  * Typed frontend seam isolating all Tauri IPC calls and event subscriptions.
  * Production uses `createTauriDacClient()`; Vitest tests inject an in-memory adapter.
@@ -28,12 +33,12 @@ export interface DacClient {
   connectDevice(mode: ConnectMode): Promise<DeviceState>;
   disconnectDevice(): Promise<DeviceState>;
   refreshState(): Promise<DeviceState>;
-  executeCommand(command: DeviceCommand): Promise<DeviceState>;
+  executeCommand(command: DeviceCommand, target?: PeqTarget): Promise<DeviceState>;
   dangerAction(action: DangerAction, confirmToken: "CONFIRM"): Promise<DeviceState>;
   listProfiles(): Promise<HeadphoneProfile[]>;
   saveProfile(profile: HeadphoneProfile): Promise<HeadphoneProfile[]>;
   deleteProfile(id: string): Promise<HeadphoneProfile[]>;
-  applyProfile(profile: HeadphoneProfile): Promise<DeviceState>;
+  applyProfile(profile: HeadphoneProfile, target?: PeqTarget): Promise<DeviceState>;
   parseAutoEq(text: string, name: string): Promise<PeqProfileData>;
   exportAutoEq(profile: PeqProfileData): Promise<string>;
   parsePeqJson(json: string, name: string): Promise<PeqProfileData>;
@@ -58,13 +63,13 @@ export function createTauriDacClient(): DacClient {
     connectDevice: (mode) => invoke<DeviceState>("connect_device", { mode }),
     disconnectDevice: () => invoke<DeviceState>("disconnect_device"),
     refreshState: () => invoke<DeviceState>("refresh_state"),
-    executeCommand: (command) => invoke<DeviceState>("execute_device_command", { command }),
+    executeCommand: (command, target) => invoke<DeviceState>("execute_device_command", { command, target }),
     dangerAction: (action, confirmToken) =>
       invoke<DeviceState>("danger_action", { action, confirmToken }),
     listProfiles: () => invoke<HeadphoneProfile[]>("list_profiles"),
     saveProfile: (profile) => invoke<HeadphoneProfile[]>("save_profile", { profile }),
     deleteProfile: (id) => invoke<HeadphoneProfile[]>("delete_profile", { id }),
-    applyProfile: (profile) => invoke<DeviceState>("apply_profile", { profile }),
+    applyProfile: (profile, target) => invoke<DeviceState>("apply_profile", { profile, target }),
     parseAutoEq: (text, name) => invoke<PeqProfileData>("parse_autoeq_text", { text, name }),
     exportAutoEq: (profile) => invoke<string>("export_autoeq_text", { profile }),
     parsePeqJson: (json, name) => invoke<PeqProfileData>("parse_peq_json_text", { json, name }),

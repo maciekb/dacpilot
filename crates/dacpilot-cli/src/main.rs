@@ -28,6 +28,7 @@ enum TransportArg {
     Auto,
     Ble,
     Usb,
+    /// Use USB and add BLE controls only when both transports identify the same unit.
     Hybrid,
 }
 

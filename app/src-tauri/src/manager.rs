@@ -29,6 +29,10 @@ pub const EVENT_PROTOCOL_TRACE: &str = "protocol-trace";
 struct ActiveTransportConnection(ActiveTransport);
 
 impl DeviceConnection for ActiveTransportConnection {
+    fn identity(&self) -> Option<&dacpilot_transport::DeviceIdentity> {
+        self.0.identity()
+    }
+
     fn kind(&self) -> TransportKind {
         self.0.kind()
     }
@@ -107,6 +111,21 @@ impl DeviceConnector for HardwareDeviceConnector {
                     .map_err(|e| e.to_string())?,
             };
             Ok(Box::new(ActiveTransportConnection(t)) as Box<dyn DeviceConnection>)
+        })
+    }
+    fn connect_companion<'a>(
+        &'a self,
+        usb: &'a dacpilot_transport::DeviceIdentity,
+    ) -> BoxFuture<'a, Result<Box<dyn DeviceConnection>, String>> {
+        Box::pin(async move {
+            let ble = BleBtr17Transport::connect_companion(Duration::from_secs(6), usb)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(
+                Box::new(ActiveTransportConnection(ActiveTransport::Ble(Box::new(
+                    ble,
+                )))) as Box<dyn DeviceConnection>,
+            )
         })
     }
 }

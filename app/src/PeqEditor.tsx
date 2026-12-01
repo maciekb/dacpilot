@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { downloadTextFile, type DacClient } from "./dacClient";
+import { PeqWrites } from "./peqWrites";
 import { PeqBandRow } from "./PeqBandRow";
 import {
   buildCurvePath,
@@ -13,6 +14,7 @@ import {
 import {
   flatBandsFromCatalog,
   type DeviceCatalog,
+  type DeviceCommand,
   type DeviceState,
   type HeadphoneProfile,
   type PeqBand,
@@ -42,7 +44,6 @@ const PLOT_W = SVG_W - PAD_L - PAD_R;
 const PLOT_H = SVG_H - PAD_T - PAD_B;
 const FREQ_TICKS = [30, 60, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const DB_TICKS = [-12, -6, 0, 6, 12];
-const DEBOUNCE_MS = 110;
 
 function formatFreqTick(f: number): string {
   return f >= 1000 ? `${(f / 1000).toFixed(f % 1000 === 0 ? 0 : 1)}k` : String(f);
@@ -93,8 +94,6 @@ export function PeqEditor({
   const dragModeRef = useRef<{ kind: "pos" } | { kind: "q"; startY: number; startQ: number }>({
     kind: "pos",
   });
-  const bandTimersRef = useRef<Map<number, number>>(new Map());
-  const masterTimerRef = useRef<number | null>(null);
   const wheelCtxRef = useRef({
     canEdit,
     selectedIdx,
@@ -103,7 +102,23 @@ export function PeqEditor({
   });
 
   // Capture a clean Revert snapshot whenever transport or preset changes with loaded bands
-  const snapshotKey = `${state.transport ?? "none"}:${state.eq_preset ?? -1}`;
+  const snapshotKey = `${state.connected}:${state.driver_id}:${state.transport}:${state.session_generation ?? 0}:${state.eq_preset}`;
+  const target = useMemo(() => ({
+    generation: state.session_generation ?? 0,
+    preset: state.eq_preset,
+  }), [state.session_generation, state.eq_preset]);
+  const execute = (command: DeviceCommand) => client.executeCommand(command, target);
+  const writes = useMemo(
+    () => new PeqWrites((edit) => client.executeCommand(edit, target), onStateChange, onError),
+    [client, onStateChange, onError, snapshotKey, target],
+  );
+  useLayoutEffect(() => {
+    writes.activate();
+    return () => writes.cancel();
+  }, [writes]);
+
+  const runPeqAction = (action: () => Promise<DeviceState>) =>
+    runCmd(() => writes.perform(action));
   useEffect(() => {
     if (state.connected && state.peq_bands.length > 0) {
       setRevertSnapshot((prev) => {
@@ -127,15 +142,6 @@ export function PeqEditor({
     return () => window.clearTimeout(t);
   }, [armedReset]);
 
-  useEffect(() => {
-    return () => {
-      bandTimersRef.current.forEach((t) => window.clearTimeout(t));
-      if (masterTimerRef.current !== null) {
-        window.clearTimeout(masterTimerRef.current);
-      }
-    };
-  }, []);
-
   function closeIoMenu() {
     if (ioMenuRef.current) ioMenuRef.current.open = false;
   }
@@ -148,33 +154,13 @@ export function PeqEditor({
           ? prev.peq_bands.map((b) => (b.index === updated.index ? updated : b))
           : flatBandsFromCatalog(catalog).map((b) => (b.index === updated.index ? updated : b)),
     }));
-    const existing = bandTimersRef.current.get(updated.index);
-    if (existing !== undefined) {
-      window.clearTimeout(existing);
-    }
-    const timer = window.setTimeout(() => {
-      bandTimersRef.current.delete(updated.index);
-      client
-        .executeCommand({ type: "set_peq_band", band: updated })
-        .then(onStateChange)
-        .catch((e) => onError(String(e)));
-    }, DEBOUNCE_MS);
-    bandTimersRef.current.set(updated.index, timer);
+    writes.edit({ type: "set_peq_band", band: updated });
   }
 
   function scheduleMasterGainWrite(gainDb: number) {
     const rounded = Math.round(Math.min(Math.max(gainDb, -24), 12) * 10) / 10;
     onLocalPatch((prev) => ({ ...prev, master_gain_db: rounded }));
-    if (masterTimerRef.current !== null) {
-      window.clearTimeout(masterTimerRef.current);
-    }
-    masterTimerRef.current = window.setTimeout(() => {
-      masterTimerRef.current = null;
-      client
-        .executeCommand({ type: "set_master_gain", gain_db: rounded })
-        .then(onStateChange)
-        .catch((e) => onError(String(e)));
-    }, DEBOUNCE_MS);
+    writes.edit({ type: "set_master_gain", gain_db: rounded });
   }
 
   wheelCtxRef.current = { canEdit, selectedIdx, bands, scheduleBandWrite };
@@ -259,9 +245,9 @@ export function PeqEditor({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const mode = fileModeRef.current;
     const text = await file.text();
     const baseName = file.name.replace(/\.(txt|json)$/i, "");
-    const mode = fileModeRef.current;
 
     await runCmd(async () => {
       const parsed =
@@ -269,12 +255,12 @@ export function PeqEditor({
           ? await client.parseAutoEq(text, baseName)
           : await client.parsePeqJson(text, baseName);
       setProfileName(parsed.name);
-      return client.executeCommand({
+      return writes.perform(() => execute({
         type: "apply_peq_bands",
         master_gain_db: parsed.preamp_db,
         bands: parsed.bands,
-      });
-    }, onStateChange);
+      }));
+    });
   }
 
   async function handleExport(kind: "autoeq" | "json") {
@@ -374,12 +360,10 @@ export function PeqEditor({
                 aria-label="USB PEQ Preset"
                 disabled={busy}
                 value={state.eq_preset ?? 0}
-                onChange={(e) =>
-                  runCmd(
-                    () => client.executeCommand({ type: "set_eq_preset", id: Number(e.target.value) }),
-                    onStateChange,
-                  )
-                }
+                onChange={(e) => {
+                  const id = Number(e.currentTarget.value);
+                  void runPeqAction(() => execute({ type: "set_eq_preset", id }));
+                }}
               >
                 <option value={0}>OFF</option>
                 {usbPresets.map((p) => (
@@ -394,12 +378,10 @@ export function PeqEditor({
                 aria-label="Bluetooth EQ Preset"
                 disabled={busy}
                 value={state.eq_preset ?? 160}
-                onChange={(e) =>
-                  runCmd(
-                    () => client.executeCommand({ type: "set_eq_preset", id: Number(e.target.value) }),
-                    onStateChange,
-                  )
-                }
+                onChange={(e) => {
+                  const id = Number(e.currentTarget.value);
+                  void runPeqAction(() => execute({ type: "set_eq_preset", id }));
+                }}
               >
                 {catalog.eq_presets.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -436,14 +418,13 @@ export function PeqEditor({
               disabled={!canEdit || busy || !isDirty}
               onClick={() => {
                 if (!revertSnapshot) return;
-                runCmd(
+                runPeqAction(
                   () =>
-                    client.executeCommand({
+                    execute({
                       type: "apply_peq_bands",
                       master_gain_db: revertSnapshot.masterGain,
                       bands: revertSnapshot.bands,
                     }),
-                  onStateChange,
                 );
               }}
             >
@@ -462,14 +443,13 @@ export function PeqEditor({
                       masterGain,
                       bands: bands.map((b) => ({ ...b })),
                     });
-                    runCmd(
+                    runPeqAction(
                       () =>
-                        client.executeCommand({
+                        execute({
                           type: "apply_peq_bands",
                           master_gain_db: 0,
                           bands: flatBandsFromCatalog(catalog),
                         }),
-                      onStateChange,
                     );
                   }}
                 >
@@ -540,7 +520,7 @@ export function PeqEditor({
                 className="btn btn-primary btn-sm"
                 disabled={!canEdit || busy}
                 onClick={() =>
-                  runCmd(() => client.executeCommand({ type: "save_usb_peq" }), onStateChange)
+                  runPeqAction(() => execute({ type: "save_usb_peq" }))
                 }
               >
                 Save to DAC
@@ -551,7 +531,7 @@ export function PeqEditor({
 
         {!state.connected ? (
           <p className="muted-note">
-            Connect your DAC via Bluetooth or USB to inspect and shape the 10-band hardware PEQ curve.
+            Connect your DAC via Bluetooth or USB to inspect and shape the hardware PEQ curve.
           </p>
         ) : isUsb && state.eq_preset === 0 ? (
           <p className="muted-note">
@@ -569,12 +549,12 @@ export function PeqEditor({
                   className="btn btn-sm"
                   disabled={busy}
                   onClick={() =>
-                    runCmd(async () => {
+                    runPeqAction(async () => {
                       if (isBle && !state.eq_enabled) {
-                        await client.executeCommand({ type: "set_eq_enabled", enabled: true });
+                        await execute({ type: "set_eq_enabled", enabled: true });
                       }
-                      return client.executeCommand({ type: "set_eq_preset", id: 160 });
-                    }, onStateChange)
+                      return execute({ type: "set_eq_preset", id: 160 });
+                    })
                   }
                 >
                   Switch to USER1
@@ -676,7 +656,7 @@ export function PeqEditor({
                 className="btn btn-ghost btn-sm"
                 onClick={() => setShowAllBands((v) => !v)}
               >
-                {showAllBands ? "Single Band" : "All 10 Bands"}
+                {showAllBands ? "Single Band" : `All ${bands.length} Bands`}
               </button>
             </div>
 
@@ -757,7 +737,7 @@ export function PeqEditor({
                   className="btn"
                   disabled={!canEdit || busy}
                   title={`Apply ${p.name} (Preamp ${p.master_gain_db.toFixed(1)} dB)`}
-                  onClick={() => runCmd(() => client.applyProfile(p), onStateChange)}
+                  onClick={() => runPeqAction(() => client.applyProfile(p, target))}
                 >
                   {p.name}
                 </button>

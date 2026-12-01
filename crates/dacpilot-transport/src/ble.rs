@@ -113,6 +113,7 @@ impl BleRawLink for BtleplugRawLink {
 }
 
 pub struct BleBtr17Transport {
+    identity: Option<crate::DeviceIdentity>,
     driver: &'static dyn DeviceDriver,
     link: Box<dyn BleRawLink>,
     io_lock: Mutex<()>,
@@ -138,6 +139,7 @@ impl BleBtr17Transport {
         enable_pacing: bool,
     ) -> Self {
         Self {
+            identity: None,
             driver,
             link,
             io_lock: Mutex::new(()),
@@ -220,7 +222,25 @@ impl BleBtr17Transport {
         Ok(found)
     }
 
+    pub fn identity(&self) -> Option<&crate::DeviceIdentity> {
+        self.identity.as_ref()
+    }
+
     pub async fn connect(scan_timeout: Duration) -> Result<Self, TransportError> {
+        Self::connect_matching(scan_timeout, None).await
+    }
+
+    pub async fn connect_companion(
+        scan_timeout: Duration,
+        usb: &crate::DeviceIdentity,
+    ) -> Result<Self, TransportError> {
+        Self::connect_matching(scan_timeout, Some(usb)).await
+    }
+
+    async fn connect_matching(
+        scan_timeout: Duration,
+        expected: Option<&crate::DeviceIdentity>,
+    ) -> Result<Self, TransportError> {
         let manager = Manager::new()
             .await
             .map_err(|e| TransportError::Ble(e.to_string()))?;
@@ -251,8 +271,17 @@ impl BleBtr17Transport {
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
                     if let Some(driver) = match_ble_driver(&props) {
+                        if expected.is_some_and(|id| id.driver != driver.id()) {
+                            continue;
+                        }
+                        if expected.is_some() && found.is_some() {
+                            let _ = adapter.stop_scan().await;
+                            return Err(TransportError::NotFound("Unambiguous BLE companion"));
+                        }
                         found = Some((p, driver));
-                        break;
+                        if expected.is_none() {
+                            break;
+                        }
                     }
                 }
             }
@@ -273,11 +302,11 @@ impl BleBtr17Transport {
             return Err(TransportError::UnsupportedOnTransport(TransportKind::Ble));
         }
 
-        if !peripheral
+        let was_connected = peripheral
             .is_connected()
             .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?
-        {
+            .map_err(|e| TransportError::Ble(e.to_string()))?;
+        if !was_connected {
             peripheral
                 .connect()
                 .await
@@ -294,6 +323,28 @@ impl BleBtr17Transport {
         let bat_uuid = Uuid::parse_str(BATTERY_LEVEL_CHAR_UUID).unwrap();
 
         let chars = peripheral.characteristics();
+        // Standard Device Information service / Serial Number String. A peripheral
+        // identifier, advertised model, or Bluetooth address alone cannot identify its USB peer.
+        let dis = btleplug::api::bleuuid::uuid_from_u16(0x180a);
+        let serial_uuid = btleplug::api::bleuuid::uuid_from_u16(0x2a25);
+        let mut identity = None;
+        if let Some(ch) = chars.iter().find(|c| {
+            c.service_uuid == dis
+                && c.uuid == serial_uuid
+                && c.properties.contains(CharPropFlags::READ)
+        }) {
+            if let Ok(Ok(bytes)) = timeout(Duration::from_secs(1), peripheral.read(ch)).await {
+                identity = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|serial| crate::DeviceIdentity::from_serial(driver.id(), serial));
+            }
+        }
+        if expected.is_some_and(|usb| !usb.matches(identity.as_ref())) {
+            if !was_connected {
+                let _ = peripheral.disconnect().await;
+            }
+            return Err(TransportError::NotFound("Verified BLE companion"));
+        }
         let cmd_char = chars
             .iter()
             .find(|c| c.uuid == cmd_uuid)
@@ -370,7 +421,9 @@ impl BleBtr17Transport {
             disconnect_rx,
             notif_task,
         };
-        Ok(Self::from_raw_link(driver, Box::new(link), true))
+        let mut transport = Self::from_raw_link(driver, Box::new(link), true);
+        transport.identity = identity;
+        Ok(transport)
     }
 
     pub fn subscribe_battery(&self) -> broadcast::Receiver<u8> {

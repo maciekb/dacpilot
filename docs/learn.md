@@ -10,7 +10,7 @@ The app and CLI show a snapshot of a connected Device called **Device State**. I
 
 A **Transport** is a channel DacPilot uses to monitor and control a Device. The available Transport can change with the connection or the Device's hardware switch.
 
-On the BTR17, BLE reads battery and Bluetooth telemetry and controls settings such as gain, volume, and display. With USB audio active, USB HID controls UAC PEQ and the operating system reports the audio format. A hybrid connection keeps BLE available for the other controls while USB handles UAC PEQ. The [BTR17 protocol specification](btr17-protocol.md) records the verified firmware behavior.
+On the BTR17, BLE reads battery and Bluetooth telemetry and controls settings such as gain, volume, and display. With USB audio active, USB HID controls UAC PEQ and the operating system reports the audio format. DacPilot adds BLE controls to a USB connection when both transports identify the same physical unit. If the match is missing or ambiguous, the Device stays on USB. The [BTR17 protocol specification](btr17-protocol.md) records the verified firmware behavior.
 
 The [`--transport`](reference/cli.md#--transport) option lets you choose how the CLI opens a connection. On Linux, USB HID access can require the [DacPilot udev rule](../README.md#linux-usb-hid-permissions-udev).
 
@@ -22,7 +22,7 @@ Two DACs can use the same Transport and expose different controls. DacPilot matc
 
 ## PEQ and Headphone Profiles
 
-**Parametric EQ (PEQ)** adjusts the frequency response. A band has a center frequency, gain, Q (which controls bandwidth), and filter type. Open **Equalizer** to see how the bands combine. The editor can import and export AutoEQ/EqualizerAPO text and compatible JSON.
+**Parametric EQ (PEQ)** adjusts the frequency response. A band has a center frequency, gain, Q (which controls bandwidth), and filter type. Open **Equalizer** to see how the bands combine. The editor can import and export AutoEQ/EqualizerAPO text and compatible JSON. The JA11 has five bands and the BTR17 has ten. When a profile has more bands than the Device supports, DacPilot skips excess bands at 0 dB. Any excess band with gain or attenuation causes an error before the Device settings change.
 
 A **Headphone Profile** saves a set of PEQ bands, master gain, gain, and DAC filter settings locally for a pair of headphones. The desktop app can recall a saved profile from **Overview** and apply the settings available for the connected Device. Use **Save to DAC** in the equalizer when you want to store the current PEQ configuration on a Device that supports that operation.
 
