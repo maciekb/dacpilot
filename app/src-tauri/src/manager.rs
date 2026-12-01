@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dacpilot_protocol::{
-    DeviceState, GainLevel, PeqBand, ScreenRotation, TransportKind, UacMode, VolumeSteps,
+    DeviceState, GainLevel, HeadphoneProfile, PeqBand, ScreenRotation, TransportKind, UacMode,
+    VolumeSteps,
 };
 use dacpilot_transport::{
     ActiveTransport, BleBtr17Transport, DeviceWatcher, UsbBtr17Transport, WatchEvent,
@@ -481,17 +482,39 @@ impl AppState {
     }
 
     pub async fn set_eq_preset(&self, app: &AppHandle, id: u8) -> Result<DeviceState, String> {
-        let is_usb = {
+        let kind = {
             let guard = self.transport.lock().await;
             let t = guard.as_ref().ok_or("Not connected")?;
             t.set_eq_preset(id).await.map_err(|e| e.to_string())?;
-            t.kind() == TransportKind::UsbHid
+            t.kind()
         };
-        if is_usb {
+        if kind == TransportKind::UsbHid {
             // Re-read USB state so bands & master gain reflect the newly selected preset
             return self.refresh_full(app).await;
         }
-        self.device_state.lock().await.eq_preset = Some(id);
+        {
+            let mut ds = self.device_state.lock().await;
+            ds.eq_preset = Some(id);
+        }
+        // Reload BLE PEQ bands & master gain for the newly selected preset
+        let reloaded = {
+            let guard = self.transport.lock().await;
+            if let Some(t) = guard.as_ref() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                t.reload_ble_peq().await.ok()
+            } else {
+                None
+            }
+        };
+        if let Some((mg, bands)) = reloaded {
+            let mut ds = self.device_state.lock().await;
+            if mg.is_some() {
+                ds.master_gain_db = mg;
+            }
+            if !bands.is_empty() {
+                ds.peq_bands = bands;
+            }
+        }
         Ok(self.publish_state(app).await)
     }
 
@@ -658,20 +681,7 @@ impl AppState {
         app: &AppHandle,
         band: PeqBand,
     ) -> Result<DeviceState, String> {
-        {
-            let guard = self.transport.lock().await;
-            let t = guard.as_ref().ok_or("Not connected")?;
-            t.set_usb_peq_band(&band).map_err(|e| e.to_string())?;
-        }
-        {
-            let mut ds = self.device_state.lock().await;
-            if let Some(existing) = ds.peq_bands.iter_mut().find(|b| b.index == band.index) {
-                *existing = band;
-            } else {
-                ds.peq_bands.push(band);
-            }
-        }
-        Ok(self.publish_state(app).await)
+        self.set_peq_band(app, band).await
     }
 
     pub async fn set_usb_master_gain(
@@ -679,18 +689,318 @@ impl AppState {
         app: &AppHandle,
         gain_db: f32,
     ) -> Result<DeviceState, String> {
+        self.set_master_gain(app, gain_db).await
+    }
+
+    /// Unified PEQ band write for both BLE (`0x130D01`) and USB HID (`CMD 21`).
+    pub async fn set_peq_band(
+        &self,
+        app: &AppHandle,
+        band: PeqBand,
+    ) -> Result<DeviceState, String> {
         {
             let guard = self.transport.lock().await;
             let t = guard.as_ref().ok_or("Not connected")?;
-            t.set_usb_master_gain(gain_db).map_err(|e| e.to_string())?;
+            t.set_peq_band(&band).await.map_err(|e| e.to_string())?;
         }
-        self.device_state.lock().await.master_gain_db = Some(gain_db);
+        {
+            let mut ds = self.device_state.lock().await;
+            if let Some(existing) = ds.peq_bands.iter_mut().find(|b| b.index == band.index) {
+                *existing = band;
+            } else {
+                ds.peq_bands.push(band);
+                ds.peq_bands.sort_by_key(|b| b.index);
+            }
+        }
         Ok(self.publish_state(app).await)
+    }
+
+    /// Unified PEQ master gain write for both BLE (`0x130E01`) and USB HID (`CMD 23`).
+    pub async fn set_master_gain(
+        &self,
+        app: &AppHandle,
+        gain_db: f32,
+    ) -> Result<DeviceState, String> {
+        let rounded = (gain_db.clamp(-24.0, 12.0) * 10.0).round() / 10.0;
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_master_gain(rounded)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.master_gain_db = Some(rounded);
+        Ok(self.publish_state(app).await)
+    }
+
+    /// Apply a full set of PEQ bands + master gain (used by Flat, Revert, AutoEQ/JSON import, Profiles).
+    pub async fn apply_peq_bands(
+        &self,
+        app: &AppHandle,
+        master_gain_db: f32,
+        bands: Vec<PeqBand>,
+    ) -> Result<DeviceState, String> {
+        let rounded_mg = (master_gain_db.clamp(-24.0, 12.0) * 10.0).round() / 10.0;
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_master_gain(rounded_mg)
+                .await
+                .map_err(|e| e.to_string())?;
+            for band in &bands {
+                t.set_peq_band(band).await.map_err(|e| e.to_string())?;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        {
+            let mut ds = self.device_state.lock().await;
+            ds.master_gain_db = Some(rounded_mg);
+            ds.peq_bands = bands;
+            ds.peq_bands.sort_by_key(|b| b.index);
+        }
+        Ok(self.publish_state(app).await)
+    }
+
+    /// Reset current EQ preset (BLE `0x130F01` or USB flat reset) and reload bands.
+    pub async fn reset_eq(&self, app: &AppHandle) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.reset_eq().await.map_err(|e| e.to_string())?;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.refresh_full(app).await
+    }
+
+    /// Apply a saved headphone profile (PEQ + master gain on both transports; Gain + DAC filter on BLE).
+    pub async fn apply_headphone_profile(
+        &self,
+        app: &AppHandle,
+        profile: HeadphoneProfile,
+    ) -> Result<DeviceState, String> {
+        let is_ble = {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.kind() == TransportKind::Ble
+        };
+
+        if is_ble {
+            if let Some(gain) = profile.gain {
+                let _ = self.set_gain(app, gain == GainLevel::High).await;
+            }
+            if let Some(filter_id) = profile.dac_filter {
+                let _ = self.set_dac_filter(app, filter_id).await;
+            }
+        }
+
+        self.apply_peq_bands(app, profile.master_gain_db, profile.bands)
+            .await
     }
 
     pub async fn save_usb_peq(&self) -> Result<(), String> {
         let guard = self.transport.lock().await;
         let t = guard.as_ref().ok_or("Not connected")?;
         t.save_usb_peq().map_err(|e| e.to_string())
+    }
+
+    pub async fn set_volume_limit(
+        &self,
+        app: &AppHandle,
+        limit: u8,
+    ) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_volume_limit(limit).await.map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.volume_limit = Some(limit);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_call_volume(&self, app: &AppHandle, vol: u8) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_call_volume(vol).await.map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.call_volume = Some(vol);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_tip_volume(&self, app: &AppHandle, vol: u8) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_tip_volume(vol).await.map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.tip_volume = Some(vol);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_channel_balance(
+        &self,
+        app: &AppHandle,
+        db: i8,
+    ) -> Result<DeviceState, String> {
+        let clamped = db.clamp(-12, 12);
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_channel_balance(clamped)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.channel_balance_db = Some(clamped);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_distortion_comp(
+        &self,
+        app: &AppHandle,
+        h2: u8,
+        h3: u8,
+    ) -> Result<DeviceState, String> {
+        let h2 = h2.min(5);
+        let h3 = h3.min(5);
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_distortion_comp(h2, h3)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        {
+            let mut ds = self.device_state.lock().await;
+            ds.distortion_h2 = Some(h2);
+            ds.distortion_h3 = Some(h3);
+        }
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_bt_codecs_mask(
+        &self,
+        app: &AppHandle,
+        mask: u8,
+    ) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_bt_codecs_mask(mask)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.bt_codecs_mask = Some(mask);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_wake_screen(
+        &self,
+        app: &AppHandle,
+        power_only: bool,
+    ) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_wake_screen_power_only(power_only)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.wake_screen_power_only = Some(power_only);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_lockscreen_buttons(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+    ) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_lockscreen_buttons(enabled)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.lockscreen_buttons = Some(enabled);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_button_mapping(
+        &self,
+        app: &AppHandle,
+        slot: &str,
+        action: u8,
+    ) -> Result<DeviceState, String> {
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            match slot {
+                "prev_single" => t.set_prev_single_action(action).await,
+                "prev_double" => t.set_prev_double_action(action).await,
+                "next_single" => t.set_next_single_action(action).await,
+                "next_double" => t.set_next_double_action(action).await,
+                "wheel_double" => t.set_wheel_double_action(action).await,
+                _ => return Err(format!("Unknown button slot: {slot}")),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        {
+            let mut ds = self.device_state.lock().await;
+            match slot {
+                "prev_single" => ds.prev_single_action = Some(action),
+                "prev_double" => ds.prev_double_action = Some(action),
+                "next_single" => ds.next_single_action = Some(action),
+                "next_double" => ds.next_double_action = Some(action),
+                "wheel_double" => ds.wheel_double_action = Some(action),
+                _ => {}
+            }
+        }
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn set_device_name(
+        &self,
+        app: &AppHandle,
+        name: String,
+    ) -> Result<DeviceState, String> {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Bluetooth device name cannot be empty".into());
+        }
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            t.set_device_name(&trimmed)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.device_state.lock().await.device_name = Some(trimmed);
+        Ok(self.publish_state(app).await)
+    }
+
+    pub async fn danger_action(
+        &self,
+        app: &AppHandle,
+        action: &str,
+        confirm_token: &str,
+    ) -> Result<DeviceState, String> {
+        if confirm_token != "CONFIRM" {
+            return Err("Confirmation required for destructive action".into());
+        }
+        {
+            let guard = self.transport.lock().await;
+            let t = guard.as_ref().ok_or("Not connected")?;
+            match action {
+                "power_off" => t.power_off().await,
+                "clear_pairing" => t.clear_pairing().await,
+                "factory_reset" => t.factory_reset().await,
+                _ => return Err(format!("Unknown danger action: {action}")),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        if matches!(action, "power_off" | "factory_reset") {
+            return self.disconnect_manual(app).await;
+        }
+        Ok(self.publish_state(app).await)
     }
 }

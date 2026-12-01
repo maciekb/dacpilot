@@ -2,105 +2,17 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-type TransportKind = "ble" | "usb_hid" | "spp";
-type GainLevel = "low" | "high";
-type VolumeSteps = "steps60" | "steps120";
-type UacMode = "uac1" | "uac2";
-type ScreenRotation = "deg0" | "deg90" | "deg180" | "deg270";
-
-interface PeqBand {
-  index: number;
-  freq_hz: number;
-  gain_db: number;
-  q: number;
-  filter_type: "pk" | "lsc" | "hsc";
-}
-
-interface UsbAudioFormat {
-  device_name: string;
-  sample_rate_hz: number;
-  bit_depth: number | null;
-  channels: number | null;
-}
-
-interface DeviceState {
-  connected: boolean;
-  stale: boolean;
-  transport: TransportKind | null;
-  model: string;
-  device_name: string | null;
-  firmware_version: string | null;
-  battery_percent: number | null;
-  active_codec: string | { unknown: number } | null;
-  usb_audio_format: UsbAudioFormat | null;
-  volume: number | null;
-  volume_steps: VolumeSteps | null;
-  volume_limit: number | null;
-  gain: GainLevel | null;
-  dac_filter: number | null;
-  eq_enabled: boolean | null;
-  eq_preset: number | null;
-  master_gain_db: number | null;
-  peq_bands: PeqBand[];
-  brightness: number | null;
-  screen_timeout_sec: number | null;
-  screen_rotation: ScreenRotation | null;
-  charge_protection: boolean | null;
-  car_mode: boolean | null;
-  uac_mode: UacMode | null;
-  bt_multipoint: boolean | null;
-  idle_power_off_min: number | null;
-  bt_codecs_mask: number | null;
-}
-
-interface AppSettings {
-  auto_switch: boolean;
-  close_to_tray: boolean;
-  poll_interval_sec: number;
-  autostart: boolean;
-}
-
-interface StaticCatalog {
-  dac_filters: { id: number; name: string }[];
-  eq_presets: { id: number; label: string; custom: boolean }[];
-}
-
-const EMPTY_STATE: DeviceState = {
-  connected: false,
-  stale: false,
-  transport: null,
-  model: "No device",
-  device_name: null,
-  firmware_version: null,
-  battery_percent: null,
-  active_codec: null,
-  usb_audio_format: null,
-  volume: null,
-  volume_steps: null,
-  volume_limit: null,
-  gain: null,
-  dac_filter: null,
-  eq_enabled: null,
-  eq_preset: null,
-  master_gain_db: null,
-  peq_bands: [],
-  brightness: null,
-  screen_timeout_sec: null,
-  screen_rotation: null,
-  charge_protection: null,
-  car_mode: null,
-  uac_mode: null,
-  bt_multipoint: null,
-  idle_power_off_min: null,
-  bt_codecs_mask: null,
-};
-
-const DEFAULT_SETTINGS: AppSettings = {
-  auto_switch: true,
-  close_to_tray: true,
-  poll_interval_sec: 4,
-  autostart: false,
-};
+import { AdvancedSettings } from "./AdvancedSettings";
+import { PeqEditor } from "./PeqEditor";
+import {
+  DEFAULT_SETTINGS,
+  EMPTY_STATE,
+  type AppSettings,
+  type DeviceState,
+  type HeadphoneProfile,
+  type StaticCatalog,
+  type UsbAudioFormat,
+} from "./types";
 
 function formatCodec(codec: DeviceState["active_codec"]): string {
   if (!codec) return "—";
@@ -134,7 +46,12 @@ function formatUsbStream(fmt: UsbAudioFormat | null): string {
 export function App() {
   const [state, setState] = useState<DeviceState>(EMPTY_STATE);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [catalog, setCatalog] = useState<StaticCatalog>({ dac_filters: [], eq_presets: [] });
+  const [profiles, setProfiles] = useState<HeadphoneProfile[]>([]);
+  const [catalog, setCatalog] = useState<StaticCatalog>({
+    dac_filters: [],
+    eq_presets: [],
+    bt_codec_bits: [],
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -142,6 +59,7 @@ export function App() {
     invoke<StaticCatalog>("get_catalog").then(setCatalog).catch(() => {});
     invoke<DeviceState>("get_state").then(setState).catch(() => {});
     invoke<AppSettings>("get_app_settings").then(setSettings).catch(() => {});
+    invoke<HeadphoneProfile[]>("list_profiles").then(setProfiles).catch(() => {});
 
     let unlistenState: (() => void) | undefined;
     let unlistenSettings: (() => void) | undefined;
@@ -184,10 +102,8 @@ export function App() {
   }
 
   const isBle = state.connected && state.transport === "ble";
-  const isUsb = state.connected && state.transport === "usb_hid";
   const maxVol = state.volume_steps === "steps120" ? 120 : 60;
   const pillStatus = state.connected ? "connected" : state.stale ? "stale" : "idle";
-  const usbPresets = catalog.eq_presets.filter((p) => p.custom || p.id === 240);
 
   return (
     <main className="content-grid">
@@ -196,7 +112,7 @@ export function App() {
           <h1>DacPilot</h1>
           <span className="pill" data-status={pillStatus}>
             {state.connected
-              ? `${state.model} · ${state.transport === "usb_hid" ? "USB HID" : "BLE"}`
+              ? `${state.device_name || state.model} · ${state.transport === "usb_hid" ? "USB HID" : "BLE"}`
               : state.stale
                 ? `${state.model} · Stale${settings.auto_switch ? " · Reconnecting…" : ""}`
                 : "Disconnected"}
@@ -292,12 +208,12 @@ export function App() {
 
       <section className="cards-grid">
         <article className="card">
-          <h2>Audio & DAC</h2>
+          <h2>Audio &amp; DAC</h2>
 
           <div className="row-col">
             <div className="row">
               <span className="label">Volume</span>
-              <span>{state.volume ?? "—"}</span>
+              <span className="tabular">{state.volume ?? "—"}</span>
             </div>
             <input
               type="range"
@@ -424,12 +340,12 @@ export function App() {
         </article>
 
         <article className="card">
-          <h2>Display & System</h2>
+          <h2>Display &amp; System</h2>
 
           <div className="row-col">
             <div className="row">
               <span className="label">Brightness</span>
-              <span>{state.brightness !== null ? `${state.brightness} / 5` : "—"}</span>
+              <span className="tabular">{state.brightness !== null ? `${state.brightness} / 5` : "—"}</span>
             </div>
             <input
               type="range"
@@ -592,99 +508,29 @@ export function App() {
         </article>
       </section>
 
-      <article className="card">
-        <div className="row">
-          <h2>USB UAC PEQ</h2>
-          {isUsb && (
-            <div className="actions">
-              <select
-                aria-label="USB PEQ Preset"
-                disabled={busy}
-                value={state.eq_preset ?? 0}
-                onChange={(e) =>
-                  runCmd(() => invoke<DeviceState>("set_eq_preset", { id: Number(e.target.value) }), setState)
-                }
-              >
-                <option value={0}>OFF</option>
-                {usbPresets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-              <button
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() => runCmd(() => invoke("save_usb_peq"))}
-              >
-                Save to DAC
-              </button>
-            </div>
-          )}
-        </div>
+      <PeqEditor
+        state={state}
+        catalog={catalog}
+        profiles={profiles}
+        busy={busy}
+        onStateChange={setState}
+        onLocalPatch={(updater) => setState(updater)}
+        onProfilesChange={setProfiles}
+        onError={setError}
+        runCmd={runCmd}
+      />
 
-        {!isUsb ? (
-          <p className="muted-note">
-            Connect BTR17 in USB (PC) mode to inspect OS USB audio format and edit hardware UAC PEQ bands (HID Report 0x07).
-          </p>
-        ) : (
-          <div className="peq-table">
-            {state.usb_audio_format && (
-              <div className="row">
-                <span className="label">OS Audio Endpoint</span>
-                <strong>
-                  {state.usb_audio_format.device_name} · {formatUsbStream(state.usb_audio_format)}
-                  {state.usb_audio_format.channels ? ` · ${state.usb_audio_format.channels}ch` : ""}
-                </strong>
-              </div>
-            )}
-            <div className="row">
-              <span className="label">Master Gain</span>
-              <strong>{state.master_gain_db !== null ? `${state.master_gain_db.toFixed(1)} dB` : "—"}</strong>
-            </div>
-            {state.eq_preset === 0 ? (
-              <p className="muted-note">
-                UAC PEQ is currently OFF. Select a USER1–USER10 preset above or from the menu bar to load and edit bands.
-              </p>
-            ) : (
-              state.peq_bands.map((b) => (
-                <div key={b.index} className="peq-row">
-                  <span>#{b.index + 1}</span>
-                  <span>{b.freq_hz} Hz</span>
-                  <input
-                    type="range"
-                    min={-12}
-                    max={12}
-                    step={0.1}
-                    value={b.gain_db}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const g = Number(e.target.value);
-                      setState((s) => ({
-                        ...s,
-                        peq_bands: s.peq_bands.map((x) => (x.index === b.index ? { ...x, gain_db: g } : x)),
-                      }));
-                    }}
-                    onPointerUp={(e) => {
-                      const updated = { ...b, gain_db: Number((e.target as HTMLInputElement).value) };
-                      runCmd(() => invoke<DeviceState>("set_usb_peq_band", { band: updated }), setState);
-                    }}
-                    onKeyUp={(e) => {
-                      const updated = { ...b, gain_db: Number((e.target as HTMLInputElement).value) };
-                      runCmd(() => invoke<DeviceState>("set_usb_peq_band", { band: updated }), setState);
-                    }}
-                  />
-                  <span>{b.gain_db >= 0 ? `+${b.gain_db.toFixed(1)}` : b.gain_db.toFixed(1)} dB</span>
-                  <span>Q {b.q.toFixed(2)}</span>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-      </article>
+      <AdvancedSettings
+        state={state}
+        catalog={catalog}
+        busy={busy}
+        onStateChange={setState}
+        onLocalPatch={(updater) => setState(updater)}
+        runCmd={runCmd}
+      />
 
       <article className="card">
-        <h2>Monitoring & Desktop</h2>
+        <h2>Monitoring &amp; Desktop</h2>
         <div className="prefs-grid">
           <div className="row">
             <span className="label">Auto-Switch BT ↔ USB</span>

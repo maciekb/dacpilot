@@ -1,0 +1,154 @@
+export type TransportKind = "ble" | "usb_hid" | "spp";
+export type GainLevel = "low" | "high";
+export type VolumeSteps = "steps60" | "steps120";
+export type UacMode = "uac1" | "uac2";
+export type ScreenRotation = "deg0" | "deg90" | "deg180" | "deg270";
+export type PeqFilterType = "pk" | "lsc" | "hsc";
+
+export interface PeqBand {
+  index: number;
+  freq_hz: number;
+  gain_db: number;
+  q: number;
+  filter_type: PeqFilterType;
+}
+
+export interface PeqProfileData {
+  name: string;
+  preamp_db: number;
+  bands: PeqBand[];
+}
+
+export interface HeadphoneProfile {
+  id: string;
+  name: string;
+  master_gain_db: number;
+  bands: PeqBand[];
+  gain: GainLevel | null;
+  dac_filter: number | null;
+}
+
+export interface UsbAudioFormat {
+  device_name: string;
+  sample_rate_hz: number;
+  bit_depth: number | null;
+  channels: number | null;
+}
+
+export interface DeviceState {
+  connected: boolean;
+  stale: boolean;
+  transport: TransportKind | null;
+  model: string;
+  device_name: string | null;
+  firmware_version: string | null;
+  battery_percent: number | null;
+  active_codec: string | { unknown: number } | null;
+  usb_audio_format: UsbAudioFormat | null;
+  volume: number | null;
+  volume_steps: VolumeSteps | null;
+  volume_limit: number | null;
+  call_volume: number | null;
+  tip_volume: number | null;
+  channel_balance_db: number | null;
+  gain: GainLevel | null;
+  dac_filter: number | null;
+  distortion_h2: number | null;
+  distortion_h3: number | null;
+  eq_enabled: boolean | null;
+  eq_preset: number | null;
+  master_gain_db: number | null;
+  peq_bands: PeqBand[];
+  brightness: number | null;
+  screen_timeout_sec: number | null;
+  wake_screen_power_only: boolean | null;
+  screen_rotation: ScreenRotation | null;
+  charge_protection: boolean | null;
+  car_mode: boolean | null;
+  uac_mode: UacMode | null;
+  bt_multipoint: boolean | null;
+  idle_power_off_min: number | null;
+  lockscreen_buttons: boolean | null;
+  prev_single_action: number | null;
+  prev_double_action: number | null;
+  next_single_action: number | null;
+  next_double_action: number | null;
+  wheel_double_action: number | null;
+  bt_codecs_mask: number | null;
+  bt_codecs_supported_mask: number | null;
+}
+
+export interface AppSettings {
+  auto_switch: boolean;
+  close_to_tray: boolean;
+  poll_interval_sec: number;
+  autostart: boolean;
+}
+
+export interface StaticCatalog {
+  dac_filters: { id: number; name: string }[];
+  eq_presets: { id: number; label: string; custom: boolean }[];
+  bt_codec_bits: { bit: number; label: string }[];
+}
+
+export const EMPTY_STATE: DeviceState = {
+  connected: false,
+  stale: false,
+  transport: null,
+  model: "No device",
+  device_name: null,
+  firmware_version: null,
+  battery_percent: null,
+  active_codec: null,
+  usb_audio_format: null,
+  volume: null,
+  volume_steps: null,
+  volume_limit: null,
+  call_volume: null,
+  tip_volume: null,
+  channel_balance_db: null,
+  gain: null,
+  dac_filter: null,
+  distortion_h2: null,
+  distortion_h3: null,
+  eq_enabled: null,
+  eq_preset: null,
+  master_gain_db: null,
+  peq_bands: [],
+  brightness: null,
+  screen_timeout_sec: null,
+  wake_screen_power_only: null,
+  screen_rotation: null,
+  charge_protection: null,
+  car_mode: null,
+  uac_mode: null,
+  bt_multipoint: null,
+  idle_power_off_min: null,
+  lockscreen_buttons: null,
+  prev_single_action: null,
+  prev_double_action: null,
+  next_single_action: null,
+  next_double_action: null,
+  wheel_double_action: null,
+  bt_codecs_mask: null,
+  bt_codecs_supported_mask: null,
+};
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  auto_switch: true,
+  close_to_tray: true,
+  poll_interval_sec: 4,
+  autostart: false,
+};
+
+export const BTR17_DEFAULT_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
+
+export function makeFlatBands(): PeqBand[] {
+  return BTR17_DEFAULT_FREQS.map((freq_hz, index) => ({
+    index,
+    freq_hz,
+    gain_db: 0,
+    q: 0.71,
+    filter_type: "pk",
+  }));
+}

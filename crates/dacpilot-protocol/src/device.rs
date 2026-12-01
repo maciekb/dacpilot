@@ -223,6 +223,34 @@ pub const BTR17_EQ_PRESETS: &[EqPresetInfo] = &[
     EqPresetInfo { id: 240, label: "Bypass", custom: false },
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtCodecBitInfo {
+    pub bit: u8,
+    pub label: &'static str,
+}
+
+/// Bitmask mapping for `0x080301` (enabled BT codecs) and `0x080401` (supported BT codecs).
+pub const BTR17_BT_CODEC_BITS: &[BtCodecBitInfo] = &[
+    BtCodecBitInfo { bit: 1, label: "aptX Adaptive" },
+    BtCodecBitInfo { bit: 2, label: "AAC" },
+    BtCodecBitInfo { bit: 4, label: "LDAC" },
+    BtCodecBitInfo { bit: 8, label: "aptX" },
+    BtCodecBitInfo { bit: 16, label: "aptX-LL" },
+    BtCodecBitInfo { bit: 32, label: "aptX-HD" },
+    BtCodecBitInfo { bit: 64, label: "LHDC" },
+];
+
+/// Saved local headphone profile combining PEQ, Master Gain, Gain level, and ESS DAC filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeadphoneProfile {
+    pub id: String,
+    pub name: String,
+    pub master_gain_db: f32,
+    pub bands: Vec<PeqBand>,
+    pub gain: Option<GainLevel>,
+    pub dac_filter: Option<u8>,
+}
+
 /// OS-reported USB audio stream parameters for a connected USB DAC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbAudioFormat {
@@ -270,21 +298,47 @@ pub struct DeviceState {
     pub volume: Option<u8>,
     pub volume_steps: Option<VolumeSteps>,
     pub volume_limit: Option<u8>,
+    #[serde(default)]
+    pub call_volume: Option<u8>,
+    #[serde(default)]
+    pub tip_volume: Option<u8>,
+    #[serde(default)]
+    pub channel_balance_db: Option<i8>,
     pub gain: Option<GainLevel>,
     pub dac_filter: Option<u8>,
+    #[serde(default)]
+    pub distortion_h2: Option<u8>,
+    #[serde(default)]
+    pub distortion_h3: Option<u8>,
     pub eq_enabled: Option<bool>,
     pub eq_preset: Option<u8>,
     pub master_gain_db: Option<f32>,
     pub peq_bands: Vec<PeqBand>,
     pub brightness: Option<u8>,
     pub screen_timeout_sec: Option<u8>,
+    #[serde(default)]
+    pub wake_screen_power_only: Option<bool>,
     pub screen_rotation: Option<ScreenRotation>,
     pub charge_protection: Option<bool>,
     pub car_mode: Option<bool>,
     pub uac_mode: Option<UacMode>,
     pub bt_multipoint: Option<bool>,
     pub idle_power_off_min: Option<u8>,
+    #[serde(default)]
+    pub lockscreen_buttons: Option<bool>,
+    #[serde(default)]
+    pub prev_single_action: Option<u8>,
+    #[serde(default)]
+    pub prev_double_action: Option<u8>,
+    #[serde(default)]
+    pub next_single_action: Option<u8>,
+    #[serde(default)]
+    pub next_double_action: Option<u8>,
+    #[serde(default)]
+    pub wheel_double_action: Option<u8>,
     pub bt_codecs_mask: Option<u8>,
+    #[serde(default)]
+    pub bt_codecs_supported_mask: Option<u8>,
 }
 
 impl DeviceState {
