@@ -70,4 +70,4 @@ To cut a new release (after 1 or multiple merged PRs):
 git push origin main --follow-tags
 ```
 
-Pushing a `v*` tag triggers [release.yml](.github/workflows/release.yml), which verifies that the tag matches `Cargo.toml`, builds `.dmg` (macOS arm64/x64), `.msi`/`.exe` (Windows), and `.AppImage`/`.deb` (Linux with bundled `udev` rules), and uploads all artifacts to a **Draft GitHub Release** for review before publishing.
+Pushing a `v*` tag triggers [release.yml](.github/workflows/release.yml), which verifies that the tag matches `Cargo.toml`, runs the full test/build/clippy suite ([ci.yml](.github/workflows/ci.yml) on Ubuntu & macOS, also runnable manually via `workflow_dispatch`), builds `.dmg` (macOS arm64/x64), `.msi`/`.exe` (Windows), and `.AppImage`/`.deb` (Linux with bundled `udev` rules), and uploads all artifacts to a **Draft GitHub Release** for review before publishing.

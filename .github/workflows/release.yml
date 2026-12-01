@@ -29,9 +29,14 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+  check:
+    name: Test & Clippy
+    needs: verify-version
+    uses: ./.github/workflows/ci.yml
+
   publish-tauri:
     name: Build ${{ matrix.platform }} (${{ matrix.target }})
-    needs: verify-version
+    needs: [verify-version, check]
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
