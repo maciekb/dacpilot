@@ -3,14 +3,21 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/release.sh <version> [--commit]
+Usage: ./scripts/release.sh <patch|minor|major|X.Y.Z> [--commit]
 
-Updates the single-source workspace version in Cargo.toml, refreshes Cargo.lock
-for workspace crates, and syncs packaging templates (Homebrew/Winget).
+Bumps the single-source workspace version in Cargo.toml (at release time — regular
+PRs leave version untouched), refreshes Cargo.lock for workspace crates, and syncs
+packaging templates (Homebrew/Winget).
+
+SemVer guide:
+  patch   Bugfixes and small improvements (0.1.0 -> 0.1.1)
+  minor   New features or larger changes  (0.1.4 -> 0.2.0)
+  major   1.0.0 or breaking changes       (0.2.0 -> 1.0.0)
+  X.Y.Z   Explicit SemVer (e.g. 0.2.0 or 0.2.0-rc.1)
 
 Examples:
-  ./scripts/release.sh 0.2.0           # Update files and print next git steps
-  ./scripts/release.sh 0.2.0 --commit  # Also commit and create annotated tag v0.2.0
+  ./scripts/release.sh patch           # Update files and print next git steps
+  ./scripts/release.sh minor --commit  # Also commit and create annotated tag
 EOF
 }
 
@@ -19,7 +26,7 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
   exit 2
 fi
 
-VERSION="$1"
+ARG="$1"
 DO_COMMIT=0
 
 if [[ $# -eq 2 ]]; then
@@ -31,13 +38,41 @@ if [[ $# -eq 2 ]]; then
   fi
 fi
 
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-  echo "Error: invalid SemVer '$VERSION' (expected e.g. 0.2.0 or 0.2.0-rc.1)" >&2
-  exit 1
-fi
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+VERSION="$(python3 - "$ARG" <<'PY'
+import re
+import sys
+import tomllib
+
+arg = sys.argv[1]
+with open("Cargo.toml", "rb") as f:
+    current = tomllib.load(f)["workspace"]["package"]["version"]
+
+if arg in ("patch", "minor", "major"):
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", current)
+    if not m:
+        sys.exit(
+            f"Error: current version '{current}' has a prerelease/build suffix; "
+            "pass an explicit SemVer instead."
+        )
+    major, minor, patch = map(int, m.groups())
+    if arg == "patch":
+        print(f"{major}.{minor}.{patch + 1}")
+    elif arg == "minor":
+        print(f"{major}.{minor + 1}.0")
+    else:
+        print(f"{major + 1}.0.0")
+else:
+    if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", arg):
+        sys.exit(
+            f"Error: invalid bump/version '{arg}' "
+            "(expected patch, minor, major, or SemVer like 0.2.0)"
+        )
+    print(arg)
+PY
+)"
 
 if [[ "$DO_COMMIT" -eq 1 ]]; then
   if [[ -n "$(git status --porcelain)" ]]; then

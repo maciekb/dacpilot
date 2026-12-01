@@ -59,9 +59,14 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 `Cargo.toml` (`[workspace.package].version`) is the single source of truth for the application version across all Rust crates, the Tauri v2 bundle (`tauri.conf.json` intentionally omits `version`), and the GitHub Actions release pipeline.
 
-To prepare a new release:
+DacPilot follows **SemVer 2.0.0** with **release-time bumping** (regular PRs do not touch the version; bump once on `main` when cutting a release):
+- `patch` (`0.1.x`) — bugfixes and small improvements
+- `minor` (`0.x.0`) — new features or larger changes
+- `major` (`x.0.0`) — `1.0.0` or breaking changes
+
+To cut a new release (after 1 or multiple merged PRs):
 ```sh
-./scripts/release.sh 0.2.0 --commit
+./scripts/release.sh patch --commit   # or: minor | major | 0.2.0
 git push origin main --follow-tags
 ```
 
