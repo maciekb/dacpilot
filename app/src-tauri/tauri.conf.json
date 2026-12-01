@@ -32,6 +32,13 @@
     ],
     "macOS": {
       "infoPlist": "Info.plist"
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/etc/udev/rules.d/99-dacpilot.rules": "../../udev/99-dacpilot.rules"
+        }
+      }
     }
   }
 }

@@ -15,6 +15,18 @@ pub struct AppSettings {
     pub poll_interval_sec: u64,
     /// Start DacPilot automatically at OS login.
     pub autostart: bool,
+    /// Display host media "Now Playing" strip in the main window.
+    pub show_now_playing: bool,
+    /// Enable global OS keyboard shortcuts for Gain toggle & PEQ profile cycling.
+    pub global_shortcuts_enabled: bool,
+    pub shortcut_toggle_gain: String,
+    pub shortcut_cycle_profile: String,
+    /// Optional saved headphone profile ID to auto-apply when switching to Bluetooth (BLE).
+    pub auto_profile_ble_id: Option<String>,
+    /// Optional saved headphone profile ID to auto-apply when switching to USB HID.
+    pub auto_profile_usb_id: Option<String>,
+    /// Enable raw TX/RX Protocol Inspector capture (off by default).
+    pub protocol_inspector_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -24,6 +36,13 @@ impl Default for AppSettings {
             close_to_tray: true,
             poll_interval_sec: 4,
             autostart: false,
+            show_now_playing: true,
+            global_shortcuts_enabled: false,
+            shortcut_toggle_gain: "CmdOrCtrl+Shift+G".into(),
+            shortcut_cycle_profile: "CmdOrCtrl+Shift+E".into(),
+            auto_profile_ble_id: None,
+            auto_profile_usb_id: None,
+            protocol_inspector_enabled: false,
         }
     }
 }

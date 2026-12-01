@@ -1,15 +1,18 @@
 mod manager;
 mod profiles;
 mod settings;
+mod shortcuts;
 mod tray;
 
 use std::sync::Arc;
 
 use dacpilot_protocol::{
-    export_autoeq_txt, export_peq_json, parse_autoeq_txt, parse_peq_json, BtCodecBitInfo,
-    DeviceState, DriverRegistry, HeadphoneProfile, PeqBand, PeqProfileData, SupportedDeviceInfo,
+    export_autoeq_txt, export_peq_json, format_anonymized_trace_log, inspect_dfu_image,
+    parse_autoeq_txt, parse_peq_json, BtCodecBitInfo, DeviceState, DfuReport, DriverRegistry,
+    HeadphoneProfile, PeqBand, PeqProfileData, SupportedDeviceInfo, TraceEntry,
     BTR17_BT_CODEC_BITS, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
 };
+use dacpilot_transport::{protocol_tracer, NowPlayingInfo};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
@@ -403,6 +406,44 @@ async fn apply_profile(
 }
 
 #[tauri::command]
+async fn get_now_playing(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<NowPlayingInfo>, String> {
+    Ok(state.get_now_playing().await)
+}
+
+#[tauri::command]
+fn get_protocol_trace() -> Vec<TraceEntry> {
+    protocol_tracer().snapshot()
+}
+
+#[tauri::command]
+fn clear_protocol_trace() {
+    protocol_tracer().clear();
+}
+
+#[tauri::command]
+async fn export_protocol_trace(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let ds = state.get_state().await;
+    let model = if ds.model.is_empty() {
+        "Unknown DAC"
+    } else {
+        ds.model.as_str()
+    };
+    let entries = protocol_tracer().snapshot();
+    Ok(format_anonymized_trace_log(
+        &entries,
+        model,
+        ds.driver_id.as_deref(),
+    ))
+}
+
+#[tauri::command]
+fn inspect_dfu_bytes(bytes: Vec<u8>) -> Result<DfuReport, String> {
+    inspect_dfu_image(&bytes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn danger_action(
     action: String,
     confirm_token: String,
@@ -418,10 +459,12 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        builder = builder.plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ));
+        builder = builder
+            .plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                None,
+            ))
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     }
 
     builder
@@ -431,6 +474,8 @@ pub fn run() {
                 tauri::async_runtime::block_on(async { AppState::init_from_disk(handle) });
             app.manage(Arc::clone(&app_state));
             let _ = tray::setup_tray(handle, Arc::clone(&app_state));
+            let initial_settings = app_state.settings_snapshot_blocking();
+            let _ = shortcuts::sync_global_shortcuts(handle, &app_state, &initial_settings);
             app_state.start_background_tasks(handle.clone(), watch_rx);
             Ok(())
         })
@@ -490,6 +535,11 @@ pub fn run() {
             save_profile,
             delete_profile,
             apply_profile,
+            get_now_playing,
+            get_protocol_trace,
+            clear_protocol_trace,
+            export_protocol_trace,
+            inspect_dfu_bytes,
             danger_action,
         ])
         .run(tauri::generate_context!())

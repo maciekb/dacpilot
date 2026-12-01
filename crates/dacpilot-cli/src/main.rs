@@ -3,8 +3,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use dacpilot_protocol::fiio_gaia_v3::cmd;
 use dacpilot_protocol::{
-    DriverRegistry, GainLevel, ScreenRotation, UacMode, VolumeSteps, BTR17_DAC_FILTERS,
-    BTR17_EQ_PRESETS,
+    inspect_dfu_image, DriverRegistry, GainLevel, ScreenRotation, UacMode, VolumeSteps,
+    BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
 };
 use dacpilot_transport::{ActiveTransport, BleBtr17Transport, UsbBtr17Transport};
 
@@ -58,6 +58,8 @@ enum Commands {
     VolumeSteps { steps: u8 },
     /// List all supported DAC/AMP drivers registered in DacPilot
     Devices,
+    /// Read-only inspection of a Qualcomm/FiiO APPUHDR5 firmware DFU .bin image
+    InspectDfu { path: std::path::PathBuf },
     /// Read-only hex dump of documented BLE GET commands (diagnostics)
     InspectBle,
 }
@@ -103,6 +105,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let tag = if d.verified_on_hardware { " [verified]" } else { "" };
                 println!("  {:16} {:16} | BLE: {:15} | USB: {usb}{tag}", d.id, d.model, ble);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Commands::InspectDfu { path } = &cli.command {
+        let data = std::fs::read(path)?;
+        let report = inspect_dfu_image(&data)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("=== DFU Firmware Report (Read-Only) ===");
+            println!("  File:         {}", path.display());
+            println!("  Magic:        {} (offset 0x{:x})", report.magic, report.header_offset);
+            println!("  Size:         {} bytes", report.file_size);
+            println!("  SHA-256:      {}", report.sha256_hex);
+            if let Some(id) = &report.header_id {
+                println!("  Header ID:    {id}");
+            }
+            if let Some(soc) = &report.soc_hint {
+                println!("  SoC:          {soc}");
+            }
+            if let Some(ver) = &report.fiio_version {
+                println!("  FW Version:   {ver}");
+            }
+            if !report.build_dates.is_empty() {
+                println!("  Build Dates:  {}", report.build_dates.join(", "));
+            }
+            if !report.detected_dsp_codecs.is_empty() {
+                println!("  DSP Codecs:   {}", report.detected_dsp_codecs.join(", "));
+            }
+            println!("  Partitions:   {}", report.partitions.len());
+            for p in &report.partitions {
+                println!(
+                    "    [{:2}] type=0x{:04x} | offset=0x{:08x} | len={} B",
+                    p.index, p.partition_type, p.offset, p.length
+                );
             }
         }
         return Ok(());
@@ -271,7 +310,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             transport.set_volume_steps(s).await?;
             println!("Volume steps set to {s:?}");
         }
-        Commands::Devices => unreachable!(),
+        Commands::Devices | Commands::InspectDfu { .. } => unreachable!(),
         Commands::InspectBle => {
             let ActiveTransport::Ble(ble) = &transport else {
                 return Err("inspect-ble requires BLE transport (--transport ble)".into());

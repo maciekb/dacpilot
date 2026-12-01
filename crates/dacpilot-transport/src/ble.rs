@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, watch, Mutex};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::trace::protocol_tracer;
 use crate::TransportError;
 
 pub struct BleBtr17Transport {
@@ -235,8 +236,20 @@ impl BleBtr17Transport {
         let notif_task = tokio::spawn(async move {
             while let Some(notif) = notif_stream.next().await {
                 if notif.uuid == rsp_uuid_copy {
+                    protocol_tracer().record(
+                        TransportKind::Ble,
+                        dacpilot_protocol::TraceDirection::Rx,
+                        "BLE GATT 1102 NOTIFY",
+                        &notif.value,
+                    );
                     let _ = rx_tx_clone.send(notif.value);
                 } else if Some(notif.uuid) == bat_notify_uuid {
+                    protocol_tracer().record(
+                        TransportKind::Ble,
+                        dacpilot_protocol::TraceDirection::Rx,
+                        "BLE BAT 2A19 NOTIFY",
+                        &notif.value,
+                    );
                     if let Some(&pct) = notif.value.first() {
                         let _ = battery_tx_clone.send(pct.min(100));
                     }
@@ -296,6 +309,12 @@ impl BleBtr17Transport {
         let _guard = self.io_lock.lock().await;
         let mut rx = self.rx_tx.subscribe();
         let pkt = encode_ble_request(cmd_id, payload);
+        protocol_tracer().record(
+            TransportKind::Ble,
+            dacpilot_protocol::TraceDirection::Tx,
+            format!("GAIA_V3_4 0x{cmd_id:06x}"),
+            &pkt,
+        );
 
         self.peripheral
             .write(&self.cmd_char, &pkt, WriteType::WithResponse)
@@ -338,6 +357,12 @@ impl BleBtr17Transport {
         let _guard = self.io_lock.lock().await;
         let mut rx = self.rx_tx.subscribe();
         let pkt = encode_ble_request(cmd_id, payload);
+        protocol_tracer().record(
+            TransportKind::Ble,
+            dacpilot_protocol::TraceDirection::Tx,
+            format!("GAIA_V3_4 0x{cmd_id:06x}"),
+            &pkt,
+        );
 
         self.peripheral
             .write(&self.cmd_char, &pkt, WriteType::WithResponse)
@@ -381,6 +406,12 @@ impl BleBtr17Transport {
         let _guard = self.io_lock.lock().await;
         let mut rx = self.rx_tx.subscribe();
         let pkt = fiio_gaia_v3_1::encode_request(cmd_id, payload);
+        protocol_tracer().record(
+            TransportKind::Ble,
+            dacpilot_protocol::TraceDirection::Tx,
+            format!("GAIA_V3_1 0x{cmd_id:02x}"),
+            &pkt,
+        );
 
         self.peripheral
             .write(&self.cmd_char, &pkt, WriteType::WithResponse)
@@ -419,6 +450,12 @@ impl BleBtr17Transport {
         let _guard = self.io_lock.lock().await;
         let mut rx = self.rx_tx.subscribe();
         let pkt = fiio_gaia_legacy::encode_request(cmd_id, payload);
+        protocol_tracer().record(
+            TransportKind::Ble,
+            dacpilot_protocol::TraceDirection::Tx,
+            format!("GAIA_LEGACY 0x{cmd_id:04x}"),
+            &pkt,
+        );
 
         self.peripheral
             .write(&self.cmd_char, &pkt, WriteType::WithResponse)

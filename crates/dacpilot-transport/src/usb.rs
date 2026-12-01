@@ -11,6 +11,7 @@ use dacpilot_protocol::fiio_usb_hid::{
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 
 use crate::os_audio::query_usb_audio_format;
+use crate::trace::protocol_tracer;
 use crate::TransportError;
 
 pub struct UsbBtr17Transport {
@@ -74,6 +75,12 @@ impl UsbBtr17Transport {
         // Drain stale queued reports
         while dev.read_timeout(&mut buf, 5).unwrap_or(0) > 0 {}
 
+        protocol_tracer().record(
+            TransportKind::UsbHid,
+            dacpilot_protocol::TraceDirection::Tx,
+            format!("USB HID CMD 0x{:02x}", report[5]),
+            report,
+        );
         dev.write(report)
             .map_err(|e| TransportError::Usb(e.to_string()))?;
 
@@ -90,6 +97,12 @@ impl UsbBtr17Transport {
                 continue;
             }
             if let Some(ev) = decode_input_report(&buf[..n]) {
+                protocol_tracer().record(
+                    TransportKind::UsbHid,
+                    dacpilot_protocol::TraceDirection::Rx,
+                    format!("USB HID RSP ({n}B)"),
+                    &buf[..n],
+                );
                 return Ok(Some(ev));
             }
         }
