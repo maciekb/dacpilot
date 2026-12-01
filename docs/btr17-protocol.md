@@ -6,7 +6,7 @@ Dokumentacja techniczna transportów i protokołów komunikacyjnych FiiO BTR17 o
 3. Weryfikacji na żywo (100% read-only) na fizycznym urządzeniu **FIIO BTR17** (USB + BLE + SPP).
 4. Referencji open-source dla USB HID UAC PEQ (`adithyasource/fiiocontrol-oss/src/libs/devices/fiioBTR17.js`).
 
-> **Uwaga architektoniczna:** BTR17 nie obsługuje jednoczesnej pracy w trybie Bluetooth i USB (fizyczny przełącznik trybu `PC` / `BT` / `PHONE`). W aplikacji desktopowej oba transporty działają rozłącznie i przełączają się automatycznie w zależności od aktualnego trybu połączenia.
+> **Uwaga architektoniczna (zweryfikowane na żywo w trybie `PC`):** Fizyczny przełącznik `PC` / `BT` / `PHONE` przełącza tor audio między USB (XMOS UAC 2.0) a Bluetooth Audio (A2DP — w trybie `PC` aktywny kodek to `N/A`), **natomiast kanał sterujący BLE GATT (`BT_GAIA_V3_4`) pozostaje aktywny równolegle z USB!** Dzięki temu w trybie `PC` DacPilot może pracować hybrydowo (**`USB + BLE`**): USB HID obsługuje strumień audio UAC i niezależny **UAC PEQ**, a BLE GATT odczytuje i zapisuje pozostałe parametry urządzenia (głośność, gain, 8 filtrów DAC, bateria, ekran, zasilanie, przyciski).
 
 ---
 

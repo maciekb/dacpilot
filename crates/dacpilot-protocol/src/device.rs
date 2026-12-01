@@ -306,6 +306,9 @@ pub struct DeviceState {
     #[serde(default)]
     pub capabilities: Option<DeviceCapabilities>,
     pub transport: Option<TransportKind>,
+    /// True when a USB HID session also has an active BLE GATT control side-channel (`USB + BLE`).
+    #[serde(default)]
+    pub ble_control_linked: bool,
     pub model: String,
     pub device_name: Option<String>,
     pub firmware_version: Option<String>,
@@ -363,6 +366,34 @@ pub struct DeviceState {
 }
 
 impl DeviceState {
+    /// Merge a USB HID snapshot (audio format + UAC PEQ) with a concurrent BLE GATT
+    /// control snapshot (firmware, battery, volume, gain, DAC filter, display, device settings).
+    pub fn merge_hybrid_usb_ble(usb: &DeviceState, ble: &DeviceState) -> DeviceState {
+        let mut merged = ble.clone();
+        merged.connected = usb.connected;
+        merged.stale = false;
+        merged.transport = Some(TransportKind::UsbHid);
+        merged.ble_control_linked = true;
+        merged.driver_id = usb.driver_id.clone().or_else(|| ble.driver_id.clone());
+        if !usb.model.is_empty() {
+            merged.model = usb.model.clone();
+        }
+        merged.usb_audio_format = usb.usb_audio_format.clone();
+        merged.active_codec = None;
+        merged.eq_enabled = usb.eq_enabled;
+        merged.eq_preset = usb.eq_preset;
+        merged.master_gain_db = usb.master_gain_db;
+        merged.peq_bands = usb.peq_bands.clone();
+        merged.capabilities = match (&usb.capabilities, &ble.capabilities) {
+            (Some(u), Some(b)) => Some(DeviceCapabilities::merge_hybrid_usb_ble(u, b)),
+            (Some(u), None) => Some(u.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        merged.sync_derived();
+        merged
+    }
+
     /// Resolve the active EQ preset label via the active driver, honoring transport semantics.
     /// On USB HID, preset `0` means UAC PEQ OFF; on BLE, preset `0` is the first built-in preset.
     pub fn eq_preset_label(&self) -> Option<&'static str> {
@@ -507,9 +538,16 @@ impl DeviceState {
         let mut parts = vec![self.model.clone()];
         match self.transport {
             Some(TransportKind::UsbHid) => {
-                parts.push("USB HID".into());
+                parts.push(if self.ble_control_linked {
+                    "USB + BLE".into()
+                } else {
+                    "USB HID".into()
+                });
                 if let Some(fmt) = &self.usb_audio_format {
                     parts.push(fmt.compact_label());
+                }
+                if let Some(bat) = self.battery_percent {
+                    parts.push(format!("Battery {bat}%"));
                 }
                 if let Some(preset) = self.eq_preset_label() {
                     parts.push(format!("PEQ: {preset}"));
@@ -538,6 +576,7 @@ impl DeviceState {
     /// Mark this snapshot as disconnected while preserving the last telemetry as stale.
     pub fn mark_stale(&mut self) {
         self.connected = false;
+        self.ble_control_linked = false;
         self.stale = !self.model.is_empty();
         self.sync_derived();
     }
@@ -638,5 +677,69 @@ mod tests {
         assert_eq!(ble_jazz.display.active_eq_preset_label.as_deref(), Some("Jazz"));
         assert_eq!(ble_jazz.display.codec_label, "aptX-HD");
         assert!(ble_jazz.display.sections.device_tab);
+    }
+
+    #[test]
+    fn merge_hybrid_usb_ble_combines_usb_peq_and_ble_settings() {
+        let usb = DeviceState {
+            connected: true,
+            driver_id: Some("fiio-btr17".into()),
+            capabilities: Some(DeviceCapabilities::btr17_usb()),
+            transport: Some(TransportKind::UsbHid),
+            model: "FiiO BTR17".into(),
+            usb_audio_format: Some(UsbAudioFormat {
+                device_name: "FIIO BTR17".into(),
+                sample_rate_hz: 96_000,
+                bit_depth: Some(16),
+                channels: Some(2),
+            }),
+            eq_enabled: Some(false),
+            eq_preset: Some(0),
+            ..Default::default()
+        };
+        let ble = DeviceState {
+            connected: true,
+            driver_id: Some("fiio-btr17".into()),
+            capabilities: Some(DeviceCapabilities::btr17_ble()),
+            transport: Some(TransportKind::Ble),
+            model: "FiiO BTR17".into(),
+            firmware_version: Some("1.28".into()),
+            battery_percent: Some(80),
+            active_codec: Some(BluetoothCodec::None),
+            volume: Some(54),
+            volume_steps: Some(VolumeSteps::Steps120),
+            gain: Some(GainLevel::Low),
+            dac_filter: Some(2),
+            brightness: Some(5),
+            eq_enabled: Some(true),
+            eq_preset: Some(160),
+            ..Default::default()
+        };
+
+        let merged = DeviceState::merge_hybrid_usb_ble(&usb, &ble);
+        assert!(merged.connected);
+        assert!(merged.ble_control_linked);
+        assert_eq!(merged.transport, Some(TransportKind::UsbHid));
+        assert_eq!(merged.active_codec, None);
+        // USB owns UAC PEQ & audio format
+        assert_eq!(merged.eq_enabled, Some(false));
+        assert_eq!(merged.eq_preset, Some(0));
+        assert_eq!(merged.display.active_eq_preset_label.as_deref(), Some("OFF"));
+        assert_eq!(merged.display.usb_stream_label, "96 kHz / 16-bit");
+        // BLE supplies volume, gain, DAC filter, display, battery, firmware
+        assert_eq!(merged.firmware_version.as_deref(), Some("1.28"));
+        assert_eq!(merged.battery_percent, Some(80));
+        assert_eq!(merged.volume, Some(54));
+        assert_eq!(merged.gain, Some(GainLevel::Low));
+        assert_eq!(merged.dac_filter, Some(2));
+        assert_eq!(merged.brightness, Some(5));
+        let caps = merged.capabilities.as_ref().unwrap();
+        assert!(caps.has_usb_audio_stream);
+        assert!(!caps.has_bluetooth_codec);
+        assert!(caps.has_peq && caps.peq_needs_save_to_dac && !caps.has_eq_switch);
+        assert!(caps.has_volume && caps.has_gain && caps.has_dac_filter && caps.has_display);
+        assert!(merged.display.sections.device_tab);
+        assert!(merged.display.sections.overview_audio);
+        assert!(merged.tray_tooltip().contains("USB + BLE"));
     }
 }

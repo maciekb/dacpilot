@@ -158,6 +158,7 @@ export interface DeviceState {
   driver_id: string | null;
   capabilities: DeviceCapabilities | null;
   transport: TransportKind | null;
+  ble_control_linked: boolean;
   model: string;
   device_name: string | null;
   firmware_version: string | null;
@@ -291,6 +292,7 @@ export const EMPTY_STATE: DeviceState = {
   driver_id: null,
   capabilities: null,
   transport: null,
+  ble_control_linked: false,
   model: "No device",
   device_name: null,
   firmware_version: null,

@@ -19,7 +19,7 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 
 ## Hardware & protocol gotchas
 
-- **Exclusive modes on BTR17**: Bluetooth and USB are mutually exclusive via the physical mode switch (`BT` / `PC` / `PHONE`). `ActiveTransport::connect_auto()` probes USB HID first, then BLE; `DeviceWatcher` auto-switches when the physical switch moves.
+- **Hybrid `USB + BLE` mode on BTR17**: The physical mode switch (`BT` / `PC` / `PHONE`) switches the audio path between A2DP and UAC 2.0, **but BLE GATT (`BT_GAIA_V3_4`) remains active and writable in `PC` (USB) mode** (verified live on FW v1.28). `SessionManager` runs dual `USB + BLE` (`ActiveLink::Hybrid`) when a dual-transport USB DAC benefits from a BLE side-channel: USB HID owns OS audio format + UAC PEQ (`DeviceCommand::is_peq_command`), while BLE GATT supplies volume, gain, DAC filter, battery, display, power, buttons, and danger actions — gracefully downgrading to USB-only if BLE drops and seamlessly returning to BLE on `UsbDetached`.
 - **Transport capability split**:
   - **BLE GATT** (`00001100-d102-11e1-9b23-00025b00a5a5`, `1101` write / `1102` notify) carries full telemetry, settings, and 10-band PEQ via FiiO `BT_GAIA_V3_4` (`00 1D CC <3B-BE-cmdId>` / `00 1D CD`). Subscribe to standard BLE Battery Service (`0x180F` / `0x2A19`) for push battery updates.
   - **USB HID** (`VID=0x2972`, `PID=0x0088`, Interface 4, Report ID `0x07`) exposes **UAC PEQ only** on BTR17 (non-PEQ commands `0x01..0x10` return zero stubs on XMOS; USB-only dongles like KA17/KA15/QX13 enable them via `DeviceCapabilities`). USB sample rate & bit depth come from OS audio APIs (`os_audio.rs`: CoreAudio / WASAPI / ALSA).

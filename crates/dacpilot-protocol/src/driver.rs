@@ -150,6 +150,59 @@ impl DeviceCapabilities {
         }
     }
 
+    /// True when a USB HID connection on a dual-transport DAC (e.g. BTR17) lacks settings
+    /// that can be read and controlled concurrently via a BLE GATT side-channel.
+    pub fn benefits_from_ble_companion(&self) -> bool {
+        self.supports_ble
+            && self.supports_usb_hid
+            && (!self.has_volume
+                || !self.has_dac_filter
+                || !self.has_display
+                || !self.has_battery)
+    }
+
+    /// Merge capabilities for a concurrent `USB + BLE` hybrid session:
+    /// USB owns the active audio stream and UAC PEQ; BLE supplies all device settings,
+    /// volume, gain, DAC filter, display, battery, and danger actions.
+    pub fn merge_hybrid_usb_ble(usb: &Self, ble: &Self) -> Self {
+        let volume_scales = if !usb.volume_scales.is_empty() {
+            usb.volume_scales.clone()
+        } else {
+            ble.volume_scales.clone()
+        };
+        Self {
+            supports_ble: usb.supports_ble || ble.supports_ble,
+            supports_usb_hid: usb.supports_usb_hid || ble.supports_usb_hid,
+            has_battery: usb.has_battery || ble.has_battery,
+            has_bluetooth_codec: false,
+            has_usb_audio_stream: usb.has_usb_audio_stream,
+            has_volume: usb.has_volume || ble.has_volume,
+            volume_scales,
+            has_volume_limit: usb.has_volume_limit || ble.has_volume_limit,
+            has_call_tip_volume: usb.has_call_tip_volume || ble.has_call_tip_volume,
+            has_channel_balance: usb.has_channel_balance || ble.has_channel_balance,
+            has_gain: usb.has_gain || ble.has_gain,
+            has_dac_filter: usb.has_dac_filter || ble.has_dac_filter,
+            has_distortion_comp: usb.has_distortion_comp || ble.has_distortion_comp,
+            // Active audio path is USB UAC PEQ, so keep USB PEQ semantics (preset 0 = OFF, Save to DAC).
+            has_eq_switch: usb.has_eq_switch,
+            has_peq: usb.has_peq,
+            peq_bands: usb.peq_bands,
+            peq_needs_save_to_dac: usb.peq_needs_save_to_dac,
+            has_display: usb.has_display || ble.has_display,
+            has_screen_rotation: usb.has_screen_rotation || ble.has_screen_rotation,
+            has_charge_protection: usb.has_charge_protection || ble.has_charge_protection,
+            has_car_mode: usb.has_car_mode || ble.has_car_mode,
+            has_uac_mode: usb.has_uac_mode || ble.has_uac_mode,
+            has_bt_multipoint: usb.has_bt_multipoint || ble.has_bt_multipoint,
+            has_bt_codec_mask: usb.has_bt_codec_mask || ble.has_bt_codec_mask,
+            has_button_mapping: usb.has_button_mapping || ble.has_button_mapping,
+            has_device_rename: usb.has_device_rename || ble.has_device_rename,
+            has_idle_power_off: usb.has_idle_power_off || ble.has_idle_power_off,
+            has_danger_zone: usb.has_danger_zone || ble.has_danger_zone,
+        }
+    }
+
     pub fn btr17_ble() -> Self {
         Self {
             supports_ble: true,
