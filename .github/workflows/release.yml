@@ -10,8 +10,28 @@ permissions:
   contents: write
 
 jobs:
+  verify-version:
+    name: Verify Workspace Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read & verify Cargo.toml version
+        id: read
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "Workspace version: $VERSION"
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${{ github.ref_name }} does not match Cargo.toml [workspace.package].version (v${VERSION})"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
   publish-tauri:
     name: Build ${{ matrix.platform }} (${{ matrix.target }})
+    needs: verify-version
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -76,8 +96,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: app
-          tagName: v__VERSION__
-          releaseName: "DacPilot v__VERSION__"
+          tagName: v${{ needs.verify-version.outputs.version }}
+          releaseName: "DacPilot v${{ needs.verify-version.outputs.version }}"
           releaseBody: "Cross-platform desktop release for macOS (.dmg), Windows (.msi/.exe), and Linux (.AppImage/.deb with automatic udev rules)."
           releaseDraft: true
           prerelease: false

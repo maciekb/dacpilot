@@ -54,3 +54,15 @@ Install [udev/99-dacpilot.rules](udev/99-dacpilot.rules):
 sudo cp udev/99-dacpilot.rules /etc/udev/rules.d/99-dacpilot.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
+
+## Versioning & Releases
+
+`Cargo.toml` (`[workspace.package].version`) is the single source of truth for the application version across all Rust crates, the Tauri v2 bundle (`tauri.conf.json` intentionally omits `version`), and the GitHub Actions release pipeline.
+
+To prepare a new release:
+```sh
+./scripts/release.sh 0.2.0 --commit
+git push origin main --follow-tags
+```
+
+Pushing a `v*` tag triggers [release.yml](.github/workflows/release.yml), which verifies that the tag matches `Cargo.toml`, builds `.dmg` (macOS arm64/x64), `.msi`/`.exe` (Windows), and `.AppImage`/`.deb` (Linux with bundled `udev` rules), and uploads all artifacts to a **Draft GitHub Release** for review before publishing.

@@ -542,6 +542,24 @@ pub fn run() {
             inspect_dfu_bytes,
             danger_action,
         ])
-        .run(tauri::generate_context!())
+        .run(tauri_context())
         .expect("error while running DacPilot");
+}
+
+fn tauri_context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tauri_context;
+
+    #[test]
+    fn tauri_context_inherits_workspace_version() {
+        let context = tauri_context();
+        assert_eq!(
+            context.package_info().version.to_string(),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }
