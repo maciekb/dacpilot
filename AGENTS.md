@@ -11,7 +11,7 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 
 - **Single canonical files.** When generalizing a device-specific config, rule, or doc, replace the old file and update all references rather than keeping legacy duplicates.
 - **Single source of truth for version & release-time bumping.** Declare the app version only in root `Cargo.toml` (`[workspace.package].version`); keep `"version"` omitted from `app/src-tauri/tauri.conf.json` and `app/package.json` so Rust crates, Tauri bundles, and `release.yml` inherit it without drift. Do **not** bump the version in regular PRs; bump only at release time on `main` via `./scripts/release.sh <patch|minor|major|X.Y.Z> [--commit]` (`patch` for bugfixes/small changes, `minor` for new features, `major` for `1.0.0`/breaking changes).
-- **`crates/dacpilot-protocol` stays pure and I/O-free.** Protocol codecs (`fiio_gaia_v3`, `fiio_gaia_v3_1`, `fiio_gaia_legacy`, `fiio_usb_hid`), biquad math & AutoEQ/JSON codecs (`peq`), read-only `APPUHDR5` DFU inspection (`dfu`), trace anonymization (`trace`), and the multi-DAC driver registry (`driver`: `DeviceDriver`, `DeviceCapabilities`, `DriverRegistry`) live here with unit tests anchored to captured hardware hex vectors.
+- **`crates/dacpilot-protocol` stays pure and I/O-free.** Protocol codecs (`codec`, `command`, `fiio_gaia_v3`, `fiio_gaia_v3_1`, `fiio_gaia_legacy`, `fiio_usb_hid`), PEQ band types & AutoEQ/JSON codecs (`peq`; real-time RBJ biquad curve math lives solely in `app/src/peqMath.ts` per `docs/adr/0001-frontend-owns-peq-biquad-math.md`), read-only `APPUHDR5` DFU inspection (`dfu`), trace anonymization (`trace`), and the multi-DAC driver registry & catalog (`driver`: `DeviceDriver`, `DeviceCapabilities`, `DeviceCatalog`, `DriverRegistry`) live here with unit tests anchored to captured hardware hex vectors.
 - **`crates/dacpilot-transport` stays `Send + Sync`.** Keep `hidapi::HidDevice` wrapped in `std::sync::Mutex` so `ActiveTransport` and `DeviceWatcher` work inside Tauri async IPC handlers. Enforce with the compile-time `transport_types_are_send_sync` test.
 - **Transport separation.** Keep framing (`dacpilot-protocol`), hardware I/O & OS audio (`dacpilot-transport`), CLI (`dacpilot-cli`), and Tauri IPC/tray (`app/src-tauri`) decoupled.
 - **Capability-driven UI & tray.** Gate React sections (`App.tsx`, `PeqEditor.tsx`, `AdvancedSettings.tsx`) and native tray items (`tray.rs`) on `DeviceState.capabilities`. In `tray.rs`, mutate existing items in-place (`set_text` / `set_checked`) on telemetry ticks and call `tray.set_menu(...)` only when `TrayLayoutKey` changes so an open macOS menu never loses focus.
@@ -41,11 +41,12 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 
 - **macOS Homebrew Rust**: `rustup`/`cargo`/`rustc` are keg-only at `/opt/homebrew/opt/rustup/bin`. Prepend it to `PATH` when invoking `cargo` or `pnpm tauri`.
 - **pnpm build scripts**: `app/pnpm-workspace.yaml` uses `allowBuilds` for `esbuild`.
-- **Done criteria** — every code change must leave all four green:
+- **Done criteria** — every code change must leave all five green:
   1. `PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo test --workspace`
   2. `PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo build --workspace`
   3. `PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo clippy --workspace --all-targets -- -D warnings`
-  4. `pnpm --dir app build`
+  4. `pnpm --dir app test`
+  5. `pnpm --dir app build`
 
 ## Frontend styling (`app/src/styles.css`)
 

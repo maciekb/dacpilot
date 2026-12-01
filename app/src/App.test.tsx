@@ -1,0 +1,318 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+import { App } from "./App";
+import type { DacClient } from "./dacClient";
+import {
+  DEFAULT_SETTINGS,
+  EMPTY_CATALOG,
+  EMPTY_STATE,
+  type AppSettings,
+  type DangerAction,
+  type DeviceCapabilities,
+  type DeviceCatalog,
+  type DeviceCommand,
+  type DeviceState,
+  type HeadphoneProfile,
+} from "./types";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeBleCapabilities(): DeviceCapabilities {
+  return {
+    supports_ble: true,
+    supports_usb_hid: true,
+    has_battery: true,
+    has_bluetooth_codec: true,
+    has_usb_audio_stream: false,
+    has_volume: true,
+    volume_scales: [60, 120],
+    has_volume_limit: true,
+    has_call_tip_volume: true,
+    has_channel_balance: true,
+    has_gain: true,
+    has_dac_filter: true,
+    has_distortion_comp: true,
+    has_eq_switch: true,
+    has_peq: true,
+    peq_bands: 10,
+    peq_needs_save_to_dac: false,
+    has_display: true,
+    has_screen_rotation: true,
+    has_charge_protection: true,
+    has_car_mode: true,
+    has_uac_mode: true,
+    has_bt_multipoint: true,
+    has_bt_codec_mask: true,
+    has_button_mapping: true,
+    has_device_rename: true,
+    has_idle_power_off: true,
+    has_danger_zone: true,
+  };
+}
+
+function makeUsbCapabilities(): DeviceCapabilities {
+  return {
+    ...makeBleCapabilities(),
+    has_battery: false,
+    has_bluetooth_codec: false,
+    has_usb_audio_stream: true,
+    has_volume: false,
+    volume_scales: [],
+    has_volume_limit: false,
+    has_call_tip_volume: false,
+    has_channel_balance: false,
+    has_gain: false,
+    has_dac_filter: false,
+    has_distortion_comp: false,
+    has_eq_switch: false,
+    peq_needs_save_to_dac: true,
+    has_display: false,
+    has_screen_rotation: false,
+    has_charge_protection: false,
+    has_car_mode: false,
+    has_uac_mode: false,
+    has_bt_multipoint: false,
+    has_bt_codec_mask: false,
+    has_button_mapping: false,
+    has_device_rename: false,
+    has_idle_power_off: false,
+    has_danger_zone: false,
+  };
+}
+
+function makeTestCatalog(): DeviceCatalog {
+  return {
+    ...EMPTY_CATALOG,
+    dac_filters: [
+      { id: 0, name: "Minimum phase" },
+      { id: 2, name: "Fast-linear phase" },
+    ],
+    eq_presets: [
+      { id: 0, label: "Jazz", custom: false },
+      { id: 160, label: "USER1", custom: true },
+      { id: 240, label: "Bypass", custom: false },
+    ],
+    default_flat_bands: Array.from({ length: 10 }, (_, index) => ({
+      index,
+      freq_hz: 32 * Math.pow(2, index),
+      gain_db: 0,
+      q: 0.71,
+      filter_type: "pk" as const,
+    })),
+  };
+}
+
+class FakeDacClient implements DacClient {
+  state: DeviceState;
+  settings: AppSettings = { ...DEFAULT_SETTINGS };
+  catalog: DeviceCatalog = makeTestCatalog();
+  profiles: HeadphoneProfile[] = [];
+  commands: DeviceCommand[] = [];
+  dangers: { action: DangerAction; confirmToken: "CONFIRM" }[] = [];
+
+  constructor(initialState: DeviceState) {
+    this.state = initialState;
+  }
+
+  async getCatalog() {
+    return this.catalog;
+  }
+  async getState() {
+    return this.state;
+  }
+  async getAppSettings() {
+    return this.settings;
+  }
+  async setAppSettings(next: AppSettings) {
+    this.settings = next;
+    return next;
+  }
+  async connectDevice() {
+    return this.state;
+  }
+  async disconnectDevice() {
+    this.state = { ...EMPTY_STATE };
+    return this.state;
+  }
+  async refreshState() {
+    return this.state;
+  }
+  async executeCommand(command: DeviceCommand) {
+    this.commands.push(command);
+    if (command.type === "set_gain") {
+      this.state = { ...this.state, gain: command.gain };
+    } else if (command.type === "set_eq_enabled") {
+      this.state = { ...this.state, eq_enabled: command.enabled };
+    } else if (command.type === "set_eq_preset") {
+      this.state = { ...this.state, eq_preset: command.id };
+    }
+    return this.state;
+  }
+  async dangerAction(action: DangerAction, confirmToken: "CONFIRM") {
+    this.dangers.push({ action, confirmToken });
+    return this.state;
+  }
+  async listProfiles() {
+    return this.profiles;
+  }
+  async saveProfile(profile: HeadphoneProfile) {
+    this.profiles = [...this.profiles, profile];
+    return this.profiles;
+  }
+  async deleteProfile(id: string) {
+    this.profiles = this.profiles.filter((p) => p.id !== id);
+    return this.profiles;
+  }
+  async applyProfile() {
+    return this.state;
+  }
+  async parseAutoEq(): Promise<never> {
+    throw new Error("not used");
+  }
+  async exportAutoEq() {
+    return "";
+  }
+  async parsePeqJson(): Promise<never> {
+    throw new Error("not used");
+  }
+  async exportPeqJson() {
+    return "{}";
+  }
+  async getNowPlaying() {
+    return null;
+  }
+  async getProtocolTrace() {
+    return [];
+  }
+  async clearProtocolTrace() {}
+  async exportProtocolTrace() {
+    return "";
+  }
+  async inspectDfuBytes(): Promise<never> {
+    throw new Error("not used");
+  }
+  async onDeviceState() {
+    return () => {};
+  }
+  async onAppSettings() {
+    return () => {};
+  }
+  async onNowPlaying() {
+    return () => {};
+  }
+  async onProtocolTrace() {
+    return () => {};
+  }
+}
+
+describe("App over DacClient seam", () => {
+  it("hides Device tab on BTR17 USB and never shows Jazz badge for USB preset 0", async () => {
+    const usbState: DeviceState = {
+      ...EMPTY_STATE,
+      connected: true,
+      driver_id: "fiio-btr17",
+      transport: "usb_hid",
+      model: "FiiO BTR17",
+      capabilities: makeUsbCapabilities(),
+      eq_enabled: false,
+      eq_preset: 0,
+      usb_audio_format: {
+        device_name: "FIIO BTR17",
+        sample_rate_hz: 96_000,
+        bit_depth: 24,
+        channels: 2,
+      },
+      display: {
+        codec_label: "—",
+        usb_stream_label: "96 kHz / 24-bit",
+        active_eq_preset_label: "OFF",
+        dac_filter_name: null,
+        sections: {
+          overview_audio: false,
+          quick_device_strip: false,
+          peq_tab: true,
+          device_tab: false,
+          display_power_card: false,
+          audio_card: false,
+          bt_buttons_card: false,
+          danger_zone: false,
+        },
+      },
+    };
+    const client = new FakeDacClient(usbState);
+    render(<App client={client} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("USB · 96 kHz / 24-bit")).toBeTruthy();
+    });
+    expect(screen.queryByRole("tab", { name: "Device" })).toBeNull();
+    expect(screen.queryByText("Jazz")).toBeNull();
+  });
+
+  it("requires two-step confirmation before firing DangerAction and dispatches typed DeviceCommands", async () => {
+    const bleState: DeviceState = {
+      ...EMPTY_STATE,
+      connected: true,
+      driver_id: "fiio-btr17",
+      transport: "ble",
+      model: "FiiO BTR17",
+      capabilities: makeBleCapabilities(),
+      volume: 30,
+      gain: "low",
+      eq_enabled: false,
+      eq_preset: 0,
+      display: {
+        codec_label: "LDAC",
+        usb_stream_label: "USB Audio",
+        active_eq_preset_label: "Jazz",
+        dac_filter_name: "Minimum phase",
+        sections: {
+          overview_audio: true,
+          quick_device_strip: true,
+          peq_tab: true,
+          device_tab: true,
+          display_power_card: true,
+          audio_card: true,
+          bt_buttons_card: true,
+          danger_zone: true,
+        },
+      },
+    };
+    const client = new FakeDacClient(bleState);
+    render(<App client={client} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("BLE · LDAC")).toBeTruthy();
+    });
+
+    // Overview gain click dispatches typed DeviceCommand
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    await waitFor(() => {
+      expect(client.commands).toContainEqual({ type: "set_gain", gain: "high" });
+    });
+
+    // Switch to Device tab and test two-step Power Off confirmation
+    fireEvent.click(screen.getByRole("tab", { name: "Device" }));
+    const powerOffBtn = await screen.findByRole("button", { name: "Power Off" });
+    fireEvent.click(powerOffBtn);
+    expect(client.dangers).toHaveLength(0);
+
+    const confirmBtn = await screen.findByRole("button", { name: "Confirm Power Off" });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(client.dangers).toEqual([{ action: "power_off", confirmToken: "CONFIRM" }]);
+    });
+
+    // Switch to Equalizer tab and verify read-only preset "Switch to USER1" sequence
+    fireEvent.click(screen.getByRole("tab", { name: /Equalizer/i }));
+    const switchBtn = await screen.findByRole("button", { name: "Switch to USER1" });
+    fireEvent.click(switchBtn);
+    await waitFor(() => {
+      expect(client.commands).toContainEqual({ type: "set_eq_enabled", enabled: true });
+      expect(client.commands).toContainEqual({ type: "set_eq_preset", id: 160 });
+    });
+  });
+});

@@ -1,31 +1,41 @@
-use dacpilot_protocol::UsbAudioFormat;
+use dacpilot_protocol::{DeviceDriver, UsbAudioFormat};
 
 /// Default name fragments used to identify a FiiO BTR17 USB Audio endpoint in the OS mixer.
 pub const BTR17_AUDIO_HINTS: &[&str] = &["BTR17", "FIIO"];
 
 /// Query the host OS audio subsystem for the active USB Audio stream format of a FiiO BTR17.
 pub fn query_btr17_usb_audio_format() -> Option<UsbAudioFormat> {
-    query_usb_audio_format(BTR17_AUDIO_HINTS)
+    query_usb_audio_format(BTR17_AUDIO_HINTS, Some((0x2972, 0x0088)))
+}
+
+/// Query the host OS audio subsystem using an active `DeviceDriver`'s hints and USB VID/PID.
+pub fn query_usb_audio_format_for_driver(driver: &dyn DeviceDriver) -> Option<UsbAudioFormat> {
+    query_usb_audio_format(driver.usb_audio_hints(), driver.usb_vid_pid())
 }
 
 /// Query the host OS audio subsystem for an output audio device matching any of `name_hints`
-/// (case-insensitive, ordered by priority).
-pub fn query_usb_audio_format(name_hints: &[&str]) -> Option<UsbAudioFormat> {
+/// (case-insensitive, ordered by priority) or optional `(vid, pid)` on Linux ALSA.
+pub fn query_usb_audio_format(
+    name_hints: &[&str],
+    usb_vid_pid: Option<(u16, u16)>,
+) -> Option<UsbAudioFormat> {
     #[cfg(target_os = "macos")]
     {
+        let _ = usb_vid_pid;
         macos::query(name_hints)
     }
     #[cfg(target_os = "linux")]
     {
-        linux::query(name_hints)
+        linux::query(name_hints, usb_vid_pid)
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = usb_vid_pid;
         windows_wasapi::query(name_hints)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = name_hints;
+        let _ = (name_hints, usb_vid_pid);
         None
     }
 }
@@ -434,7 +444,8 @@ mod linux {
 
     use super::{match_hint_rank, parse_alsa_stream_info};
 
-    pub fn query(name_hints: &[&str]) -> Option<UsbAudioFormat> {
+    pub fn query(name_hints: &[&str], usb_vid_pid: Option<(u16, u16)>) -> Option<UsbAudioFormat> {
+        let expected_usbid = usb_vid_pid.map(|(v, p)| format!("{v:04x}:{p:04x}"));
         let asound = Path::new("/proc/asound");
         let entries = fs::read_dir(asound).ok()?;
         let mut best: Option<(usize, UsbAudioFormat)> = None;
@@ -466,7 +477,7 @@ mod linux {
             };
 
             let first_line = stream0.lines().next().unwrap_or(&card_id);
-            let rank = if usbid == "2972:0088" {
+            let rank = if expected_usbid.as_deref() == Some(usbid.as_str()) {
                 Some(0)
             } else {
                 match_hint_rank(first_line, name_hints).or_else(|| match_hint_rank(&card_id, name_hints))
@@ -641,7 +652,7 @@ Playback:
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_coreaudio_enumeration_runs_safely() {
-        let none = query_usb_audio_format(&["__DACPILOT_NONEXISTENT_DEVICE__"]);
+        let none = query_usb_audio_format(&["__DACPILOT_NONEXISTENT_DEVICE__"], None);
         assert!(none.is_none());
     }
 }

@@ -5,16 +5,19 @@ use btleplug::api::{
     ScanFilter, WriteType,
 };
 use btleplug::platform::{Manager, Peripheral};
-use dacpilot_protocol::device::*;
-use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry, ProtocolFamily};
-use dacpilot_protocol::fiio_gaia_legacy::{self, cmd_legacy};
-use dacpilot_protocol::fiio_gaia_v3::{
-    self, cmd, decode_ble_peq_band, decode_ble_response, decode_device_name_frames, decode_field,
-    encode_ble_peq_band, encode_ble_request, encode_channel_balance, encode_device_name,
-    encode_distortion_comp, encode_master_gain_db, DecodedField, FiioGaiaFrame,
-    BATTERY_LEVEL_CHAR_UUID, GAIA_BLE_COMMAND_UUID, GAIA_BLE_RESPONSE_UUID,
+use dacpilot_protocol::codec::{
+    apply_ble_response, ble_encode_command, ble_encode_danger_action, ble_full_state_plan,
+    ble_live_telemetry_plan, ble_match_response, ble_reload_peq_plan, format_gaia_v3_cmd_hex,
+    BleExchangeStep, BleFrameMatch, BleMatchKey, DecodedBleFrame, PostWriteSync, ProtocolError,
 };
-use dacpilot_protocol::fiio_gaia_v3_1::{self, cmd_v3_1};
+use dacpilot_protocol::command::{CommandOutcome, DangerAction, DeviceCommand, SyncedPeq};
+use dacpilot_protocol::device::{DeviceState, PeqBand, TransportKind};
+use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry, ProtocolFamily};
+use dacpilot_protocol::fiio_gaia_v3::{
+    cmd, decode_ble_peq_band, encode_ble_request, FiioGaiaFrame, BATTERY_LEVEL_CHAR_UUID,
+    GAIA_BLE_COMMAND_UUID, GAIA_BLE_RESPONSE_UUID,
+};
+use futures::future::BoxFuture;
 use futures::StreamExt;
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::time::timeout;
@@ -23,8 +26,18 @@ use uuid::Uuid;
 use crate::trace::protocol_tracer;
 use crate::TransportError;
 
-pub struct BleBtr17Transport {
-    driver: &'static dyn DeviceDriver,
+/// Internal Raw Link seam isolating BLE GATT byte I/O from protocol execution.
+pub trait BleRawLink: Send + Sync {
+    fn write(&self, data: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>>;
+    fn subscribe_rx(&self) -> broadcast::Receiver<Vec<u8>>;
+    fn subscribe_battery(&self) -> broadcast::Receiver<u8>;
+    fn subscribe_disconnect(&self) -> watch::Receiver<bool>;
+    fn read_standard_battery(&self) -> BoxFuture<'_, Option<u8>>;
+    fn is_connected(&self) -> BoxFuture<'_, bool>;
+    fn disconnect(&self) -> BoxFuture<'_, Result<(), TransportError>>;
+}
+
+struct BtleplugRawLink {
     peripheral: Peripheral,
     cmd_char: Characteristic,
     rsp_char: Characteristic,
@@ -32,17 +45,81 @@ pub struct BleBtr17Transport {
     rx_tx: broadcast::Sender<Vec<u8>>,
     battery_tx: broadcast::Sender<u8>,
     disconnect_rx: watch::Receiver<bool>,
-    io_lock: Mutex<()>,
     notif_task: tokio::task::JoinHandle<()>,
 }
 
-pub type BleTransport = BleBtr17Transport;
-
-impl Drop for BleBtr17Transport {
+impl Drop for BtleplugRawLink {
     fn drop(&mut self) {
         self.notif_task.abort();
     }
 }
+
+impl BleRawLink for BtleplugRawLink {
+    fn write(&self, data: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.peripheral
+                .write(&self.cmd_char, &data, WriteType::WithResponse)
+                .await
+                .map_err(|e| TransportError::Ble(e.to_string()))
+        })
+    }
+
+    fn subscribe_rx(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.rx_tx.subscribe()
+    }
+
+    fn subscribe_battery(&self) -> broadcast::Receiver<u8> {
+        self.battery_tx.subscribe()
+    }
+
+    fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
+        self.disconnect_rx.clone()
+    }
+
+    fn read_standard_battery(&self) -> BoxFuture<'_, Option<u8>> {
+        Box::pin(async move {
+            let ch = self.bat_char.as_ref()?;
+            self.peripheral
+                .read(ch)
+                .await
+                .ok()
+                .and_then(|v| v.first().copied())
+        })
+    }
+
+    fn is_connected(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            if *self.disconnect_rx.borrow() {
+                return false;
+            }
+            self.peripheral.is_connected().await.unwrap_or(false)
+        })
+    }
+
+    fn disconnect(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.notif_task.abort();
+            let _ = timeout(Duration::from_millis(500), async {
+                let _ = self.peripheral.unsubscribe(&self.rsp_char).await;
+                if let Some(ref ch) = self.bat_char {
+                    let _ = self.peripheral.unsubscribe(ch).await;
+                }
+                let _ = self.peripheral.disconnect().await;
+            })
+            .await;
+            Ok(())
+        })
+    }
+}
+
+pub struct BleBtr17Transport {
+    driver: &'static dyn DeviceDriver,
+    link: Box<dyn BleRawLink>,
+    io_lock: Mutex<()>,
+    enable_pacing: bool,
+}
+
+pub type BleTransport = BleBtr17Transport;
 
 pub(crate) fn match_ble_driver(props: &PeripheralProperties) -> Option<&'static dyn DeviceDriver> {
     let services: Vec<String> = props.services.iter().map(|u| u.to_string()).collect();
@@ -55,6 +132,19 @@ pub(crate) fn match_ble_driver(props: &PeripheralProperties) -> Option<&'static 
 }
 
 impl BleBtr17Transport {
+    pub fn from_raw_link(
+        driver: &'static dyn DeviceDriver,
+        link: Box<dyn BleRawLink>,
+        enable_pacing: bool,
+    ) -> Self {
+        Self {
+            driver,
+            link,
+            io_lock: Mutex::new(()),
+            enable_pacing,
+        }
+    }
+
     pub fn driver(&self) -> &'static dyn DeviceDriver {
         self.driver
     }
@@ -63,10 +153,16 @@ impl BleBtr17Transport {
         self.driver.capabilities(TransportKind::Ble)
     }
 
-    fn protocol(&self) -> ProtocolFamily {
+    fn protocol(&self) -> Result<ProtocolFamily, TransportError> {
         self.driver
             .ble_protocol()
-            .unwrap_or(ProtocolFamily::FiioGaiaV3_4)
+            .ok_or(TransportError::UnsupportedOnTransport(TransportKind::Ble))
+    }
+
+    async fn pace(&self, ms: u64) {
+        if self.enable_pacing && ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
     }
 
     /// Scan for any registered BLE DAC advertisement in `DriverRegistry`.
@@ -83,7 +179,6 @@ impl BleBtr17Transport {
             .next()
             .ok_or_else(|| TransportError::Ble("No Bluetooth adapter found".into()))?;
 
-        // Check already-known peripherals before starting an active scan
         if let Ok(peripherals) = adapter.peripherals().await {
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
@@ -170,6 +265,14 @@ impl BleBtr17Transport {
         let _ = adapter.stop_scan().await;
         let (peripheral, driver) = found.ok_or(TransportError::NotFound("Supported BLE DAC"))?;
 
+        // Fail fast before touching GATT if the matched driver's BLE protocol is unimplemented.
+        if let Some(protocol) = driver.ble_protocol() {
+            let caps = driver.capabilities(TransportKind::Ble);
+            ble_full_state_plan(protocol, &caps)?;
+        } else {
+            return Err(TransportError::UnsupportedOnTransport(TransportKind::Ble));
+        }
+
         if !peripheral
             .is_connected()
             .await
@@ -210,7 +313,6 @@ impl BleBtr17Transport {
             .await
             .map_err(|e| TransportError::Ble(e.to_string()))?;
 
-        // Subscribe to standard BLE Battery Service (0x180F / 0x2A19) for instant battery pushes.
         let mut bat_notify_uuid = None;
         if let Some(ref ch) = bat_char {
             if ch.properties.contains(CharPropFlags::NOTIFY)
@@ -258,8 +360,7 @@ impl BleBtr17Transport {
             let _ = disconnect_tx.send(true);
         });
 
-        Ok(Self {
-            driver,
+        let link = BtleplugRawLink {
             peripheral,
             cmd_char,
             rsp_char,
@@ -267,85 +368,131 @@ impl BleBtr17Transport {
             rx_tx,
             battery_tx,
             disconnect_rx,
-            io_lock: Mutex::new(()),
             notif_task,
-        })
+        };
+        Ok(Self::from_raw_link(driver, Box::new(link), true))
     }
 
-    /// Receive real-time battery percentage pushes from BLE Battery Service (`0x180F / 0x2A19`).
     pub fn subscribe_battery(&self) -> broadcast::Receiver<u8> {
-        self.battery_tx.subscribe()
+        self.link.subscribe_battery()
     }
 
-    /// Receive notification when the BLE notification stream closes (peripheral disconnected).
     pub fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
-        self.disconnect_rx.clone()
+        self.link.subscribe_disconnect()
     }
 
     pub async fn is_connected(&self) -> bool {
-        if *self.disconnect_rx.borrow() {
-            return false;
-        }
-        self.peripheral.is_connected().await.unwrap_or(false)
+        self.link.is_connected().await
     }
 
     pub async fn disconnect(&self) -> Result<(), TransportError> {
-        let _ = self.peripheral.unsubscribe(&self.rsp_char).await;
-        if let Some(ref ch) = self.bat_char {
-            let _ = self.peripheral.unsubscribe(ch).await;
-        }
-        self.notif_task.abort();
-        self.peripheral
-            .disconnect()
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))
+        self.link.disconnect().await
     }
 
+    pub async fn read_standard_battery(&self) -> Option<u8> {
+        self.link.read_standard_battery().await
+    }
+
+    /// Unified GATT write + response-matching engine for all BLE protocol families
+    /// (`BT_GAIA_V3_4` single & multi-frame, `BT_GAIA_V3_1`, `BT_GAIA_LEGACY`).
+    async fn exchange_step(
+        &self,
+        step: &BleExchangeStep,
+    ) -> Result<Vec<DecodedBleFrame>, TransportError> {
+        let _guard = self.io_lock.lock().await;
+        let mut rx = self.link.subscribe_rx();
+        protocol_tracer().record(
+            TransportKind::Ble,
+            dacpilot_protocol::TraceDirection::Tx,
+            step.trace_label.clone(),
+            &step.wire_tx,
+        );
+        let timeout_code = match step.match_key {
+            BleMatchKey::V3_4(id) => id,
+            BleMatchKey::V3_1(id) => id as u32,
+            BleMatchKey::Legacy(id) => id as u32,
+        };
+        let write_timeout = Duration::from_millis(step.timeout_ms.max(1500));
+        timeout(write_timeout, self.link.write(step.wire_tx.clone()))
+            .await
+            .map_err(|_| TransportError::Timeout(timeout_code))??;
+
+        if let Some(idle_gap_ms) = step.idle_gap_ms {
+            let mut frames = Vec::new();
+            let mut wait_dur = Duration::from_millis(step.timeout_ms);
+            let idle_dur = Duration::from_millis(idle_gap_ms);
+
+            while frames.len() < step.max_frames {
+                match timeout(wait_dur, rx.recv()).await {
+                    Ok(Ok(raw)) => match ble_match_response(step.match_key, &raw) {
+                        BleFrameMatch::Matched(frame) => {
+                            frames.push(frame);
+                            wait_dur = idle_dur;
+                        }
+                        BleFrameMatch::DeviceError(msg) => return Err(TransportError::Ble(msg)),
+                        BleFrameMatch::Ignore => {}
+                    },
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        return Err(TransportError::Ble("BLE notification stream closed".into()));
+                    }
+                    Err(_) => break,
+                }
+            }
+            if frames.is_empty() {
+                Err(TransportError::Timeout(timeout_code))
+            } else {
+                Ok(frames)
+            }
+        } else {
+            let fut = async {
+                loop {
+                    match rx.recv().await {
+                        Ok(raw) => match ble_match_response(step.match_key, &raw) {
+                            BleFrameMatch::Matched(frame) => return Ok(vec![frame]),
+                            BleFrameMatch::DeviceError(msg) => {
+                                return Err(TransportError::Ble(msg))
+                            }
+                            BleFrameMatch::Ignore => {}
+                        },
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(TransportError::Ble(
+                                "BLE notification stream closed".into(),
+                            ));
+                        }
+                    }
+                }
+            };
+            timeout(Duration::from_millis(step.timeout_ms), fut)
+                .await
+                .map_err(|_| TransportError::Timeout(timeout_code))?
+        }
+    }
+
+    /// Low-level V3.4 single-frame diagnostic helper (used by `dacpilot inspect-ble`).
     pub async fn request(
         &self,
         cmd_id: u32,
         payload: &[u8],
     ) -> Result<FiioGaiaFrame, TransportError> {
-        let _guard = self.io_lock.lock().await;
-        let mut rx = self.rx_tx.subscribe();
-        let pkt = encode_ble_request(cmd_id, payload);
-        protocol_tracer().record(
-            TransportKind::Ble,
-            dacpilot_protocol::TraceDirection::Tx,
-            format!("GAIA_V3_4 0x{cmd_id:06x}"),
-            &pkt,
-        );
-
-        self.peripheral
-            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?;
-
-        let fut = async {
-            loop {
-                match rx.recv().await {
-                    Ok(raw) => {
-                        if let Ok(frame) = decode_ble_response(&raw) {
-                            if frame.cmd_id == cmd_id {
-                                return Ok(frame);
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err(TransportError::Ble("BLE notification stream closed".into()));
-                    }
-                }
-            }
+        let step = BleExchangeStep {
+            wire_tx: encode_ble_request(cmd_id, payload),
+            match_key: BleMatchKey::V3_4(cmd_id),
+            trace_label: format!("GAIA_V3_4 0x{cmd_id:06x}"),
+            timeout_ms: 1500,
+            idle_gap_ms: None,
+            max_frames: 1,
+            pacing_ms: 0,
         };
-
-        timeout(Duration::from_millis(1500), fut)
-            .await
-            .map_err(|_| TransportError::Timeout(cmd_id))?
+        let mut frames = self.exchange_step(&step).await?;
+        match frames.pop() {
+            Some(DecodedBleFrame::V3_4(frame)) => Ok(frame),
+            _ => Err(TransportError::Timeout(cmd_id)),
+        }
     }
 
-    /// Send a BLE GAIA v3 request and collect all matching response frames arriving within `collect_window`.
-    /// Used for multi-frame / batch GET responses (`GET_DEVICE_NAME`, `GET_EQ_BAND`, `GET_EQ_NAME`).
+    /// Low-level V3.4 multi-frame diagnostic helper (used by `dacpilot inspect-ble`).
     pub async fn request_multi(
         &self,
         cmd_id: u32,
@@ -354,152 +501,32 @@ impl BleBtr17Transport {
         idle_gap: Duration,
         max_frames: usize,
     ) -> Result<Vec<FiioGaiaFrame>, TransportError> {
-        let _guard = self.io_lock.lock().await;
-        let mut rx = self.rx_tx.subscribe();
-        let pkt = encode_ble_request(cmd_id, payload);
-        protocol_tracer().record(
-            TransportKind::Ble,
-            dacpilot_protocol::TraceDirection::Tx,
-            format!("GAIA_V3_4 0x{cmd_id:06x}"),
-            &pkt,
-        );
-
-        self.peripheral
-            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?;
-
-        let mut frames = Vec::new();
-        let mut wait_dur = first_timeout;
-
-        while frames.len() < max_frames {
-            match timeout(wait_dur, rx.recv()).await {
-                Ok(Ok(raw)) => {
-                    if let Ok(frame) = decode_ble_response(&raw) {
-                        if frame.cmd_id == cmd_id {
-                            frames.push(frame);
-                            wait_dur = idle_gap;
-                        }
-                    }
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err(TransportError::Ble("BLE notification stream closed".into()));
-                }
-                Err(_) => break,
-            }
-        }
-
-        if frames.is_empty() {
-            Err(TransportError::Timeout(cmd_id))
-        } else {
-            Ok(frames)
-        }
-    }
-
-    /// Send a `BT_GAIA_V3_1` (1-byte `cmdId`) request and wait for its matching response.
-    pub async fn request_v3_1(
-        &self,
-        cmd_id: u8,
-        payload: &[u8],
-    ) -> Result<fiio_gaia_v3_1::FiioGaiaV31Frame, TransportError> {
-        let _guard = self.io_lock.lock().await;
-        let mut rx = self.rx_tx.subscribe();
-        let pkt = fiio_gaia_v3_1::encode_request(cmd_id, payload);
-        protocol_tracer().record(
-            TransportKind::Ble,
-            dacpilot_protocol::TraceDirection::Tx,
-            format!("GAIA_V3_1 0x{cmd_id:02x}"),
-            &pkt,
-        );
-
-        self.peripheral
-            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?;
-
-        let fut = async {
-            loop {
-                match rx.recv().await {
-                    Ok(raw) => {
-                        if let Ok(frame) = fiio_gaia_v3_1::decode_response(&raw) {
-                            if frame.cmd_id == cmd_id {
-                                return Ok(frame);
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err(TransportError::Ble("BLE notification stream closed".into()));
-                    }
-                }
-            }
+        let step = BleExchangeStep {
+            wire_tx: encode_ble_request(cmd_id, payload),
+            match_key: BleMatchKey::V3_4(cmd_id),
+            trace_label: format!("GAIA_V3_4 0x{cmd_id:06x}"),
+            timeout_ms: first_timeout.as_millis() as u64,
+            idle_gap_ms: Some(idle_gap.as_millis() as u64),
+            max_frames,
+            pacing_ms: 0,
         };
-
-        timeout(Duration::from_millis(1200), fut)
-            .await
-            .map_err(|_| TransportError::Timeout(cmd_id as u32))?
-    }
-
-    /// Send a legacy GAIA v1/v2 (`Vendor 0x000A`, `0x04xx`) request and wait for ACK.
-    pub async fn request_legacy(
-        &self,
-        cmd_id: u16,
-        payload: &[u8],
-    ) -> Result<fiio_gaia_legacy::FiioGaiaLegacyFrame, TransportError> {
-        let _guard = self.io_lock.lock().await;
-        let mut rx = self.rx_tx.subscribe();
-        let pkt = fiio_gaia_legacy::encode_request(cmd_id, payload);
-        protocol_tracer().record(
-            TransportKind::Ble,
-            dacpilot_protocol::TraceDirection::Tx,
-            format!("GAIA_LEGACY 0x{cmd_id:04x}"),
-            &pkt,
-        );
-
-        self.peripheral
-            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?;
-
-        let fut = async {
-            loop {
-                match rx.recv().await {
-                    Ok(raw) => match fiio_gaia_legacy::decode_response(&raw) {
-                        Ok(frame) if frame.cmd_id == cmd_id => return Ok(frame),
-                        Err(fiio_gaia_legacy::GaiaLegacyError::StatusError(code)) => {
-                            return Err(TransportError::Ble(format!(
-                                "Legacy GAIA command 0x{cmd_id:04x} status 0x{code:02x}"
-                            )));
-                        }
-                        _ => {}
-                    },
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err(TransportError::Ble("BLE notification stream closed".into()));
-                    }
-                }
-            }
-        };
-
-        timeout(Duration::from_millis(1200), fut)
-            .await
-            .map_err(|_| TransportError::Timeout(cmd_id as u32))?
-    }
-
-    pub async fn read_standard_battery(&self) -> Option<u8> {
-        let ch = self.bat_char.as_ref()?;
-        self.peripheral
-            .read(ch)
-            .await
-            .ok()
-            .and_then(|v| v.first().copied())
+        let frames = self.exchange_step(&step).await?;
+        Ok(frames
+            .into_iter()
+            .filter_map(|f| match f {
+                DecodedBleFrame::V3_4(inner) => Some(inner),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Query full read-only state from the connected BLE DAC according to its `DeviceDriver`
-    /// protocol family (`FiioGaiaV3_4`, `FiioGaiaV3_1`, or `FiioGaiaLegacy`).
+    /// protocol family and `DeviceCapabilities`.
     pub async fn read_full_state(&self) -> Result<DeviceState, TransportError> {
+        let protocol = self.protocol()?;
         let caps = self.capabilities();
+        let plan = ble_full_state_plan(protocol, &caps)?;
+
         let mut st = DeviceState {
             connected: true,
             stale: false,
@@ -510,176 +537,30 @@ impl BleBtr17Transport {
             ..Default::default()
         };
 
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_4 => {
-                let mut queries: Vec<u32> = vec![cmd::GET_VERSION];
-                if caps.has_battery {
-                    queries.push(cmd::GET_BATTERY);
-                }
-                if caps.has_bluetooth_codec {
-                    queries.push(cmd::GET_ACTIVE_CODEC);
-                }
-                if caps.has_volume {
-                    queries.push(cmd::GET_VOLUME);
-                    if caps.volume_scales.len() > 1 {
-                        queries.push(cmd::GET_VOLUME_STEPS);
-                    }
-                }
-                if caps.has_call_tip_volume {
-                    queries.push(cmd::GET_CALL_VOLUME);
-                    queries.push(cmd::GET_TIP_VOLUME);
-                }
-                if caps.has_volume_limit {
-                    queries.push(cmd::GET_VOLUME_LIMIT);
-                }
-                if caps.has_channel_balance {
-                    queries.push(cmd::GET_CHANNEL_BALANCE);
-                }
-                if caps.has_gain {
-                    queries.push(cmd::GET_GAIN);
-                }
-                if caps.has_dac_filter {
-                    queries.push(cmd::GET_DAC_FILTER);
-                }
-                if caps.has_distortion_comp {
-                    queries.push(cmd::GET_DISTORTION_COMP);
-                }
-                if caps.has_eq_switch {
-                    queries.push(cmd::GET_EQ_SWITCH);
-                    queries.push(cmd::GET_EQ_PRESET);
-                }
-                if caps.has_peq {
-                    queries.push(cmd::GET_EQ_MASTER_GAIN);
-                }
-                if caps.has_display {
-                    queries.push(cmd::GET_BRIGHTNESS);
-                    queries.push(cmd::GET_SCREEN_TIMEOUT);
-                    queries.push(cmd::GET_WAKE_SCREEN);
-                }
-                if caps.has_screen_rotation {
-                    queries.push(cmd::GET_SCREEN_ROTATION);
-                }
-                if caps.has_charge_protection {
-                    queries.push(cmd::GET_CHARGE_PROTECTION);
-                }
-                if caps.has_car_mode {
-                    queries.push(cmd::GET_CAR_MODE);
-                }
-                if caps.has_uac_mode {
-                    queries.push(cmd::GET_UAC_MODE);
-                }
-                if caps.has_bt_multipoint {
-                    queries.push(cmd::GET_BT_MULTIPOINT);
-                }
-                if caps.has_idle_power_off {
-                    queries.push(cmd::GET_IDLE_POWER_OFF);
-                }
-                if caps.has_button_mapping {
-                    queries.extend_from_slice(&[
-                        cmd::GET_LOCKSCREEN_BUTTONS,
-                        cmd::GET_PREV_SINGLE,
-                        cmd::GET_PREV_DOUBLE,
-                        cmd::GET_NEXT_SINGLE,
-                        cmd::GET_NEXT_DOUBLE,
-                        cmd::GET_WHEEL_DOUBLE,
-                    ]);
-                }
-                if caps.has_bt_codec_mask {
-                    queries.push(cmd::GET_BT_CODECS_MASK);
-                    queries.push(cmd::GET_BT_CODECS_SUPPORTED);
-                }
-
-                for q in queries {
-                    if let Ok(frame) = self.request(q, &[]).await {
-                        if let Ok(field) = decode_field(&frame) {
-                            apply_decoded_field(&mut st, field);
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-
-                if caps.has_device_rename {
-                    if let Ok(name_frames) = self
-                        .request_multi(
-                            cmd::GET_DEVICE_NAME,
-                            &[],
-                            Duration::from_millis(600),
-                            Duration::from_millis(120),
-                            6,
-                        )
-                        .await
-                    {
-                        st.device_name = decode_device_name_frames(&name_frames);
-                    }
-                }
-
-                if caps.has_peq {
-                    if let Ok(bands) = self.read_peq_bands().await {
-                        st.peq_bands = bands;
-                    }
-                }
+        for step in &plan {
+            if let Ok(frames) = self.exchange_step(step).await {
+                apply_ble_response(step.match_key, &frames, &mut st);
             }
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let queries = [
-                    cmd_v3_1::GET_VERSION,
-                    cmd_v3_1::GET_BATTERY,
-                    cmd_v3_1::GET_ACTIVE_CODEC,
-                    cmd_v3_1::GET_VOLUME,
-                    cmd_v3_1::GET_VOLUME_STEPS,
-                    cmd_v3_1::GET_GAIN,
-                    cmd_v3_1::GET_DAC_FILTER,
-                    cmd_v3_1::GET_EQ_SWITCH,
-                    cmd_v3_1::GET_EQ_PRESET,
-                    cmd_v3_1::GET_BRIGHTNESS,
-                    cmd_v3_1::GET_SCREEN_TIMEOUT,
-                    cmd_v3_1::GET_SCREEN_ROTATION,
-                    cmd_v3_1::GET_CHARGE_PROTECTION,
-                    cmd_v3_1::GET_CAR_MODE,
-                    cmd_v3_1::GET_UAC_MODE,
-                    cmd_v3_1::GET_BT_MULTIPOINT,
-                ];
-                for q in queries {
-                    if let Ok(frame) = self.request_v3_1(q, &[]).await {
-                        fiio_gaia_v3_1::apply_v3_1_frame(&mut st, &frame);
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            ProtocolFamily::FiioGaiaLegacy => {
-                let queries = [
-                    cmd_legacy::GET_VERSION,
-                    cmd_legacy::GET_BATTERY,
-                    cmd_legacy::GET_ACTIVE_CODEC,
-                    cmd_legacy::GET_VOLUME,
-                    cmd_legacy::GET_GAIN,
-                    cmd_legacy::GET_DAC_FILTER,
-                    cmd_legacy::GET_EQ_PRESET,
-                ];
-                for q in queries {
-                    if let Ok(frame) = self.request_legacy(q, &[]).await {
-                        fiio_gaia_legacy::apply_legacy_frame(&mut st, &frame);
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-            _ => {}
+            self.pace(step.pacing_ms).await;
         }
 
         if caps.has_battery && st.battery_percent.is_none() {
             st.battery_percent = self.read_standard_battery().await;
         }
+        st.sync_derived();
         Ok(st)
     }
 
-    /// Read all 10 PEQ bands for the currently active Bluetooth EQ preset (`GET_EQ_BAND [0, 10]`).
+    /// Read all PEQ bands for the currently active Bluetooth EQ preset.
     pub async fn read_peq_bands(&self) -> Result<Vec<PeqBand>, TransportError> {
+        let count = self.capabilities().peq_bands.max(1);
         let frames = self
             .request_multi(
                 cmd::GET_EQ_BAND,
-                &[0, 10],
+                &[0, count],
                 Duration::from_millis(800),
                 Duration::from_millis(150),
-                12,
+                (count as usize) + 2,
             )
             .await?;
         let mut bands: Vec<PeqBand> = frames
@@ -691,21 +572,7 @@ impl BleBtr17Transport {
         Ok(bands)
     }
 
-    /// Read BLE PEQ master gain (`GET_EQ_MASTER_GAIN 0x030E01`).
-    pub async fn read_master_gain_db(&self) -> Result<f32, TransportError> {
-        let frame = self.request(cmd::GET_EQ_MASTER_GAIN, &[]).await?;
-        if let Ok(DecodedField::EqMasterGainDb(db)) = decode_field(&frame) {
-            Ok(db)
-        } else {
-            Err(TransportError::Ble("invalid master gain response".into()))
-        }
-    }
-
-    /// Lightweight live telemetry poll: always refreshes core audio fields (codec, volume,
-    /// gain, DAC filter, EQ switch/preset). When `include_settings` is true (e.g. main window
-    /// is visible), also polls mutable display & system settings (brightness, screen timeout,
-    /// rotation, volume steps/limit, charge protection, car mode, UAC mode, multipoint, idle off).
-    /// Battery updates arrive asynchronously via BLE Battery Service `0x2A19` notifications.
+    /// Lightweight live telemetry poll, strictly gated on `DeviceCapabilities`.
     pub async fn read_live_telemetry(
         &self,
         st: &mut DeviceState,
@@ -714,108 +581,24 @@ impl BleBtr17Transport {
         if !self.is_connected().await {
             return Err(TransportError::Ble("BLE peripheral disconnected".into()));
         }
-
-        const CORE_QUERIES: &[u32] = &[
-            cmd::GET_ACTIVE_CODEC,
-            cmd::GET_VOLUME,
-            cmd::GET_GAIN,
-            cmd::GET_DAC_FILTER,
-            cmd::GET_EQ_SWITCH,
-            cmd::GET_EQ_PRESET,
-        ];
-
-        const SETTINGS_QUERIES: &[u32] = &[
-            cmd::GET_VOLUME_STEPS,
-            cmd::GET_VOLUME_LIMIT,
-            cmd::GET_BRIGHTNESS,
-            cmd::GET_SCREEN_TIMEOUT,
-            cmd::GET_SCREEN_ROTATION,
-            cmd::GET_CHARGE_PROTECTION,
-            cmd::GET_CAR_MODE,
-            cmd::GET_UAC_MODE,
-            cmd::GET_BT_MULTIPOINT,
-            cmd::GET_IDLE_POWER_OFF,
-        ];
+        let protocol = self.protocol()?;
+        let caps = self.capabilities();
+        let plan = ble_live_telemetry_plan(protocol, &caps, include_settings)?;
 
         let mut ok_count = 0usize;
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_4 => {
-                let query_iter = CORE_QUERIES.iter().chain(if include_settings {
-                    SETTINGS_QUERIES.iter()
-                } else {
-                    [].iter()
-                });
-
-                for &q in query_iter {
-                    match self.request(q, &[]).await {
-                        Ok(frame) => {
-                            ok_count += 1;
-                            if let Ok(field) = decode_field(&frame) {
-                                apply_decoded_field(st, field);
-                            }
-                        }
-                        Err(TransportError::Ble(msg)) => {
-                            return Err(TransportError::Ble(msg));
-                        }
-                        Err(_) => {}
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
+        for step in &plan {
+            if !self.is_connected().await {
+                return Err(TransportError::Ble("BLE peripheral disconnected".into()));
             }
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let queries: &[u8] = if include_settings {
-                    &[
-                        cmd_v3_1::GET_ACTIVE_CODEC,
-                        cmd_v3_1::GET_VOLUME,
-                        cmd_v3_1::GET_GAIN,
-                        cmd_v3_1::GET_DAC_FILTER,
-                        cmd_v3_1::GET_EQ_SWITCH,
-                        cmd_v3_1::GET_EQ_PRESET,
-                        cmd_v3_1::GET_BRIGHTNESS,
-                        cmd_v3_1::GET_SCREEN_TIMEOUT,
-                    ]
-                } else {
-                    &[
-                        cmd_v3_1::GET_ACTIVE_CODEC,
-                        cmd_v3_1::GET_VOLUME,
-                        cmd_v3_1::GET_GAIN,
-                        cmd_v3_1::GET_DAC_FILTER,
-                        cmd_v3_1::GET_EQ_SWITCH,
-                        cmd_v3_1::GET_EQ_PRESET,
-                    ]
-                };
-                for &q in queries {
-                    match self.request_v3_1(q, &[]).await {
-                        Ok(frame) => {
-                            ok_count += 1;
-                            fiio_gaia_v3_1::apply_v3_1_frame(st, &frame);
-                        }
-                        Err(TransportError::Ble(msg)) => return Err(TransportError::Ble(msg)),
-                        Err(_) => {}
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+            match self.exchange_step(step).await {
+                Ok(frames) => {
+                    ok_count += 1;
+                    apply_ble_response(step.match_key, &frames, st);
                 }
+                Err(TransportError::Ble(msg)) => return Err(TransportError::Ble(msg)),
+                Err(_) => {}
             }
-            ProtocolFamily::FiioGaiaLegacy => {
-                for q in [
-                    cmd_legacy::GET_ACTIVE_CODEC,
-                    cmd_legacy::GET_VOLUME,
-                    cmd_legacy::GET_GAIN,
-                    cmd_legacy::GET_DAC_FILTER,
-                    cmd_legacy::GET_EQ_PRESET,
-                ] {
-                    match self.request_legacy(q, &[]).await {
-                        Ok(frame) => {
-                            ok_count += 1;
-                            fiio_gaia_legacy::apply_legacy_frame(st, &frame);
-                        }
-                        Err(TransportError::Ble(msg)) => return Err(TransportError::Ble(msg)),
-                        Err(_) => {}
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            _ => {}
+            self.pace(step.pacing_ms).await;
         }
 
         if ok_count == 0 {
@@ -824,363 +607,341 @@ impl BleBtr17Transport {
             ));
         }
 
-        if st.battery_percent.is_none() {
+        if caps.has_battery && st.battery_percent.is_none() {
             st.battery_percent = self.read_standard_battery().await;
         }
         st.connected = true;
         st.stale = false;
+        st.sync_derived();
         Ok(())
     }
 
-    pub async fn set_u8(&self, set_cmd: u32, value: u8) -> Result<(), TransportError> {
-        let _ = self.request(set_cmd, &[value]).await?;
-        Ok(())
-    }
+    /// Execute any reversible `DeviceCommand` over BLE, applying protocol + capability guards
+    /// and running any post-write PEQ synchronization required by the protocol.
+    pub async fn execute(&self, command: &DeviceCommand) -> Result<CommandOutcome, TransportError> {
+        let protocol = self.protocol()?;
+        let caps = self.capabilities();
+        let plan = ble_encode_command(protocol, &caps, command.clone())?;
 
-    pub async fn set_volume(&self, vol: u8) -> Result<(), TransportError> {
-        let v = vol.min(120);
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self.request_v3_1(cmd_v3_1::SET_VOLUME, &[v]).await?;
-                Ok(())
-            }
-            ProtocolFamily::FiioGaiaLegacy => {
-                let _ = self.request_legacy(cmd_legacy::SET_VOLUME, &[v]).await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_VOLUME, v).await,
+        for step in &plan.steps {
+            let _ = self.exchange_step(step).await?;
+            self.pace(step.pacing_ms).await;
         }
-    }
 
-    pub async fn set_gain(&self, gain: GainLevel) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_GAIN, &[gain as u8])
-                    .await?;
-                Ok(())
+        let synced_peq = match plan.post_sync {
+            PostWriteSync::None => None,
+            PostWriteSync::ReloadPeq { delay_ms } => {
+                self.pace(delay_ms).await;
+                let reload_steps = ble_reload_peq_plan(protocol, &caps);
+                if reload_steps.is_empty() {
+                    None
+                } else {
+                    let mut tmp = DeviceState::default();
+                    for step in &reload_steps {
+                        if let Ok(frames) = self.exchange_step(step).await {
+                            apply_ble_response(step.match_key, &frames, &mut tmp);
+                        }
+                        self.pace(step.pacing_ms).await;
+                    }
+                    Some(SyncedPeq {
+                        eq_enabled: None,
+                        eq_preset: None,
+                        master_gain_db: tmp.master_gain_db,
+                        peq_bands: if tmp.peq_bands.is_empty() {
+                            None
+                        } else {
+                            Some(tmp.peq_bands)
+                        },
+                    })
+                }
             }
-            ProtocolFamily::FiioGaiaLegacy => {
-                let _ = self
-                    .request_legacy(cmd_legacy::SET_GAIN, &[gain as u8])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_GAIN, gain as u8).await,
-        }
+        };
+
+        Ok(CommandOutcome {
+            normalized: plan.normalized,
+            synced_peq,
+        })
     }
 
-    pub async fn set_dac_filter(&self, filter_id: u8) -> Result<(), TransportError> {
-        let id = filter_id.min(7);
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self.request_v3_1(cmd_v3_1::SET_DAC_FILTER, &[id]).await?;
-                Ok(())
-            }
-            ProtocolFamily::FiioGaiaLegacy => {
-                let _ = self
-                    .request_legacy(cmd_legacy::SET_DAC_FILTER, &[id])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_DAC_FILTER, id).await,
-        }
-    }
-
-    pub async fn set_eq_enabled(&self, enabled: bool) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_EQ_SWITCH, &[u8::from(enabled)])
-                    .await?;
-                Ok(())
-            }
-            ProtocolFamily::FiioGaiaLegacy => {
-                let target = if enabled { 0 } else { 240 };
-                let _ = self
-                    .request_legacy(cmd_legacy::SET_EQ_PRESET, &[target])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_EQ_SWITCH, u8::from(enabled)).await,
-        }
-    }
-
-    pub async fn set_eq_preset(&self, preset_id: u8) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_EQ_PRESET, &[preset_id])
-                    .await?;
-                Ok(())
-            }
-            ProtocolFamily::FiioGaiaLegacy => {
-                let _ = self
-                    .request_legacy(cmd_legacy::SET_EQ_PRESET, &[preset_id])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_EQ_PRESET, preset_id).await,
-        }
-    }
-
-    pub async fn set_brightness(&self, level: u8) -> Result<(), TransportError> {
-        let idx = fiio_gaia_v3::encode_brightness(level);
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_BRIGHTNESS, &[idx])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_BRIGHTNESS, idx).await,
-        }
-    }
-
-    pub async fn set_screen_timeout(&self, seconds: u8) -> Result<(), TransportError> {
-        let step = fiio_gaia_v3::encode_screen_timeout_sec(seconds);
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_SCREEN_TIMEOUT, &[step])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_SCREEN_TIMEOUT, step).await,
-        }
-    }
-
-    pub async fn set_screen_rotation(&self, rot: ScreenRotation) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_SCREEN_ROTATION, &[rot as u8])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_SCREEN_ROTATION, rot as u8).await,
-        }
-    }
-
-    pub async fn set_charge_protection(&self, enabled: bool) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_CHARGE_PROTECTION, &[u8::from(enabled)])
-                    .await?;
-                Ok(())
-            }
-            _ => {
-                self.set_u8(cmd::SET_CHARGE_PROTECTION, u8::from(enabled))
-                    .await
-            }
-        }
-    }
-
-    pub async fn set_car_mode(&self, enabled: bool) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_CAR_MODE, &[u8::from(enabled)])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_CAR_MODE, u8::from(enabled)).await,
-        }
-    }
-
-    pub async fn set_uac_mode(&self, mode: UacMode) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_UAC_MODE, &[mode as u8])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_UAC_MODE, mode as u8).await,
-        }
-    }
-
-    pub async fn set_bt_multipoint(&self, enabled: bool) -> Result<(), TransportError> {
-        match self.protocol() {
-            ProtocolFamily::FiioGaiaV3_1 => {
-                let _ = self
-                    .request_v3_1(cmd_v3_1::SET_BT_MULTIPOINT, &[u8::from(enabled)])
-                    .await?;
-                Ok(())
-            }
-            _ => self.set_u8(cmd::SET_BT_MULTIPOINT, u8::from(enabled)).await,
-        }
-    }
-
-    pub async fn set_idle_power_off(&self, minutes: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_IDLE_POWER_OFF, minutes.min(30)).await
-    }
-
-    pub async fn set_volume_steps(&self, steps: VolumeSteps) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_VOLUME_STEPS, steps as u8).await
-    }
-
-    pub async fn set_volume_limit(&self, limit: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_VOLUME_LIMIT, limit.clamp(20, 120))
-            .await
-    }
-
-    pub async fn set_call_volume(&self, vol: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_CALL_VOLUME, vol.min(120)).await
-    }
-
-    pub async fn set_tip_volume(&self, vol: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_TIP_VOLUME, vol.min(120)).await
-    }
-
-    pub async fn set_channel_balance(&self, db: i8) -> Result<(), TransportError> {
-        let payload = encode_channel_balance(db);
-        let _ = self.request(cmd::SET_CHANNEL_BALANCE, &payload).await?;
-        Ok(())
-    }
-
-    pub async fn set_distortion_comp(&self, h2: u8, h3: u8) -> Result<(), TransportError> {
-        let payload = encode_distortion_comp(h2, h3);
-        let _ = self.request(cmd::SET_DISTORTION_COMP, &payload).await?;
-        Ok(())
-    }
-
-    pub async fn set_peq_band(&self, band: &PeqBand) -> Result<(), TransportError> {
-        let payload = encode_ble_peq_band(band);
-        let _ = self.request(cmd::SET_EQ_BAND, &payload).await?;
-        Ok(())
-    }
-
-    pub async fn set_master_gain(&self, gain_db: f32) -> Result<(), TransportError> {
-        let payload = encode_master_gain_db(gain_db);
-        let _ = self.request(cmd::SET_EQ_MASTER_GAIN, &payload).await?;
-        Ok(())
-    }
-
-    pub async fn reset_eq(&self) -> Result<(), TransportError> {
-        let _ = self.request(cmd::RESET_EQ, &[]).await?;
-        Ok(())
-    }
-
-    pub async fn set_bt_codecs_mask(&self, mask: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_BT_CODECS_MASK, mask).await
-    }
-
-    pub async fn set_wake_screen_power_only(&self, power_only: bool) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_WAKE_SCREEN, u8::from(power_only)).await
-    }
-
-    pub async fn set_lockscreen_buttons(&self, enabled: bool) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_LOCKSCREEN_BUTTONS, u8::from(enabled))
-            .await
-    }
-
-    pub async fn set_prev_single_action(&self, action: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_PREV_SINGLE, action).await
-    }
-
-    pub async fn set_prev_double_action(&self, action: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_PREV_DOUBLE, action).await
-    }
-
-    pub async fn set_next_single_action(&self, action: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_NEXT_SINGLE, action).await
-    }
-
-    pub async fn set_next_double_action(&self, action: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_NEXT_DOUBLE, action).await
-    }
-
-    pub async fn set_wheel_double_action(&self, action: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_WHEEL_DOUBLE, action).await
-    }
-
-    pub async fn set_device_name(&self, name: &str) -> Result<(), TransportError> {
-        let bytes = encode_device_name(name);
-        if bytes.is_empty() {
-            return Err(TransportError::Ble("Device name cannot be empty".into()));
-        }
-        let _ = self.request(cmd::SET_DEVICE_NAME, &bytes).await?;
-        Ok(())
-    }
-
-    /// Send an executable action command (e.g. POWER_OFF, CLEAR_PAIRING, FACTORY_RESET)
-    /// without failing if the device disconnects immediately before replying.
-    async fn send_action_best_effort(&self, cmd_id: u32) -> Result<(), TransportError> {
+    /// Execute a confirmed destructive `DangerAction` without waiting for a reply that may
+    /// never arrive if the device powers off immediately.
+    pub async fn execute_danger(&self, action: DangerAction) -> Result<(), TransportError> {
+        let protocol = self.protocol()?;
+        let caps = self.capabilities();
+        let pkt = ble_encode_danger_action(protocol, &caps, action)?;
         let _guard = self.io_lock.lock().await;
-        let pkt = encode_ble_request(cmd_id, &[]);
-        self.peripheral
-            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))
-    }
-
-    pub async fn power_off(&self) -> Result<(), TransportError> {
-        self.send_action_best_effort(cmd::POWER_OFF).await
-    }
-
-    pub async fn clear_pairing(&self) -> Result<(), TransportError> {
-        self.send_action_best_effort(cmd::CLEAR_PAIRING).await
-    }
-
-    pub async fn factory_reset(&self) -> Result<(), TransportError> {
-        self.send_action_best_effort(cmd::FACTORY_RESET).await
+        protocol_tracer().record(
+            TransportKind::Ble,
+            dacpilot_protocol::TraceDirection::Tx,
+            format!("GAIA_V3_4 DANGER {}", action.name()),
+            &pkt,
+        );
+        self.link.write(pkt).await
     }
 
     pub fn format_gaia_v3_cmd_hex(cmd_id: u32, payload: &[u8]) -> String {
-        fiio_gaia_v3::encode_ble_request(cmd_id, payload)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        format_gaia_v3_cmd_hex(cmd_id, payload)
     }
 }
 
-fn apply_decoded_field(st: &mut DeviceState, field: DecodedField) {
-    match field {
-        DecodedField::FirmwareVersion(v) => st.firmware_version = Some(v),
-        DecodedField::BatteryPercent(v) => st.battery_percent = Some(v),
-        DecodedField::ActiveCodec(v) => st.active_codec = Some(v),
-        DecodedField::Volume(v) => st.volume = Some(v),
-        DecodedField::CallVolume(v) => st.call_volume = Some(v),
-        DecodedField::TipVolume(v) => st.tip_volume = Some(v),
-        DecodedField::VolumeLimit(v) => st.volume_limit = Some(v),
-        DecodedField::ChannelBalanceDb(v) => st.channel_balance_db = Some(v),
-        DecodedField::VolumeSteps(v) => st.volume_steps = Some(v),
-        DecodedField::Gain(v) => st.gain = Some(v),
-        DecodedField::DacFilter(v) => st.dac_filter = Some(v),
-        DecodedField::DistortionComp { h2, h3 } => {
-            st.distortion_h2 = Some(h2);
-            st.distortion_h3 = Some(h3);
+#[allow(dead_code)]
+fn _assert_protocol_error_maps(_e: ProtocolError) -> TransportError {
+    _e.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use dacpilot_protocol::device::{BluetoothCodec, GainLevel, PeqFilterType};
+    use dacpilot_protocol::driver::DriverRegistry;
+    use dacpilot_protocol::fiio_gaia_legacy::cmd_legacy;
+    use dacpilot_protocol::fiio_gaia_v3::{cmd, FIIO_RSP_PREFIX};
+    use dacpilot_protocol::fiio_gaia_v3_1::cmd_v3_1;
+
+    use super::*;
+
+    type Responder = Box<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+
+    struct FakeBleRawLink {
+        tx_log: Arc<StdMutex<Vec<Vec<u8>>>>,
+        responder: Responder,
+        rx_tx: broadcast::Sender<Vec<u8>>,
+        battery_tx: broadcast::Sender<u8>,
+        disconnect_tx: watch::Sender<bool>,
+        disconnect_rx: watch::Receiver<bool>,
+        standard_battery: Option<u8>,
+        connected: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeBleRawLink {
+        fn new(
+            responder: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync + 'static,
+            standard_battery: Option<u8>,
+        ) -> (Self, Arc<StdMutex<Vec<Vec<u8>>>>) {
+            let tx_log = Arc::new(StdMutex::new(Vec::new()));
+            let (rx_tx, _) = broadcast::channel(64);
+            let (battery_tx, _) = broadcast::channel(16);
+            let (disconnect_tx, disconnect_rx) = watch::channel(false);
+            let link = Self {
+                tx_log: Arc::clone(&tx_log),
+                responder: Box::new(responder),
+                rx_tx,
+                battery_tx,
+                disconnect_tx,
+                disconnect_rx,
+                standard_battery,
+                connected: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            };
+            (link, tx_log)
         }
-        DecodedField::EqEnabled(v) => st.eq_enabled = Some(v),
-        DecodedField::EqPreset(v) => st.eq_preset = Some(v),
-        DecodedField::EqMasterGainDb(v) => st.master_gain_db = Some(v),
-        DecodedField::EqBand(band) => {
-            if let Some(existing) = st.peq_bands.iter_mut().find(|b| b.index == band.index) {
-                *existing = band;
-            } else {
-                st.peq_bands.push(band);
-            }
+    }
+
+    impl BleRawLink for FakeBleRawLink {
+        fn write(&self, data: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
+            self.tx_log.lock().unwrap().push(data.clone());
+            let replies = (self.responder)(&data);
+            let rx_tx = self.rx_tx.clone();
+            Box::pin(async move {
+                for r in replies {
+                    let _ = rx_tx.send(r);
+                }
+                Ok(())
+            })
         }
-        DecodedField::Brightness(v) => st.brightness = Some(v),
-        DecodedField::ScreenTimeoutSec(v) => st.screen_timeout_sec = Some(v),
-        DecodedField::WakeScreenPowerOnly(v) => st.wake_screen_power_only = Some(v),
-        DecodedField::ScreenRotation(v) => st.screen_rotation = Some(v),
-        DecodedField::IdlePowerOffMin(v) => st.idle_power_off_min = Some(v),
-        DecodedField::LockscreenButtons(v) => st.lockscreen_buttons = Some(v),
-        DecodedField::PrevSingleAction(v) => st.prev_single_action = Some(v),
-        DecodedField::PrevDoubleAction(v) => st.prev_double_action = Some(v),
-        DecodedField::NextSingleAction(v) => st.next_single_action = Some(v),
-        DecodedField::NextDoubleAction(v) => st.next_double_action = Some(v),
-        DecodedField::WheelDoubleAction(v) => st.wheel_double_action = Some(v),
-        DecodedField::ChargeProtection(v) => st.charge_protection = Some(v),
-        DecodedField::CarMode(v) => st.car_mode = Some(v),
-        DecodedField::UacMode(v) => st.uac_mode = Some(v),
-        DecodedField::BtMultipoint(v) => st.bt_multipoint = Some(v),
-        DecodedField::BtCodecsMask(v) => st.bt_codecs_mask = Some(v),
-        DecodedField::BtCodecsSupportedMask(v) => st.bt_codecs_supported_mask = Some(v),
-        DecodedField::Raw { .. } => {}
+
+        fn subscribe_rx(&self) -> broadcast::Receiver<Vec<u8>> {
+            self.rx_tx.subscribe()
+        }
+
+        fn subscribe_battery(&self) -> broadcast::Receiver<u8> {
+            self.battery_tx.subscribe()
+        }
+
+        fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
+            self.disconnect_rx.clone()
+        }
+
+        fn read_standard_battery(&self) -> BoxFuture<'_, Option<u8>> {
+            let bat = self.standard_battery;
+            Box::pin(async move { bat })
+        }
+
+        fn is_connected(&self) -> BoxFuture<'_, bool> {
+            let ok = self.connected.load(std::sync::atomic::Ordering::Relaxed)
+                && !*self.disconnect_rx.borrow();
+            Box::pin(async move { ok })
+        }
+
+        fn disconnect(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+            self.connected
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.disconnect_tx.send(true);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn v3_4_rsp(cmd_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + payload.len());
+        out.extend_from_slice(&FIIO_RSP_PREFIX);
+        out.push(((cmd_id >> 16) & 0xFF) as u8);
+        out.push(((cmd_id >> 8) & 0xFF) as u8);
+        out.push((cmd_id & 0xFF) as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn btr17_full_state_reassembles_multiframe_name_and_peq_bands() {
+        let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let (link, _) = FakeBleRawLink::new(
+            |tx| {
+                if tx.len() < 6 {
+                    return vec![];
+                }
+                let cmd_id = ((tx[3] as u32) << 16) | ((tx[4] as u32) << 8) | (tx[5] as u32);
+                match cmd_id {
+                    cmd::GET_VERSION => vec![v3_4_rsp(cmd_id, &[1, 28])],
+                    cmd::GET_BATTERY => vec![v3_4_rsp(cmd_id, &[82])],
+                    cmd::GET_ACTIVE_CODEC => vec![v3_4_rsp(cmd_id, &[7])], // LDAC
+                    cmd::GET_VOLUME => vec![v3_4_rsp(cmd_id, &[44])],
+                    cmd::GET_GAIN => vec![v3_4_rsp(cmd_id, &[1])],
+                    cmd::GET_BRIGHTNESS => vec![v3_4_rsp(cmd_id, &[4])], // 0-based -> level 5
+                    cmd::GET_SCREEN_TIMEOUT => vec![v3_4_rsp(cmd_id, &[2])], // 0-based -> 15s
+                    cmd::GET_EQ_MASTER_GAIN => vec![v3_4_rsp(cmd_id, &(-25i16).to_be_bytes())],
+                    cmd::GET_DEVICE_NAME => vec![
+                        v3_4_rsp(
+                            cmd_id,
+                            &[0xff, 0x0a, b'F', b'I', b'I', b'O', b' ', b'B', b'T', b'R'],
+                        ),
+                        v3_4_rsp(cmd_id, &[b'1', b'7', 0xff]),
+                    ],
+                    cmd::GET_EQ_BAND => vec![
+                        v3_4_rsp(cmd_id, &[0, 0, 0x00, 0x14, 0x00, 0x64, 0x00, 0x64, 0x00]),
+                        v3_4_rsp(cmd_id, &[1, 1, 0xff, 0xec, 0x03, 0xe8, 0x00, 0x8d, 0x02]),
+                    ],
+                    _ => vec![v3_4_rsp(cmd_id, &[0])],
+                }
+            },
+            None,
+        );
+
+        let ble = BleBtr17Transport::from_raw_link(driver, Box::new(link), false);
+        let st = ble.read_full_state().await.unwrap();
+        assert_eq!(st.firmware_version.as_deref(), Some("1.28"));
+        assert_eq!(st.battery_percent, Some(82));
+        assert_eq!(st.active_codec, Some(BluetoothCodec::Ldac));
+        assert_eq!(st.volume, Some(44));
+        assert_eq!(st.gain, Some(GainLevel::High));
+        assert_eq!(st.brightness, Some(5));
+        assert_eq!(st.screen_timeout_sec, Some(15));
+        assert_eq!(st.device_name.as_deref(), Some("FIIO BTR17"));
+        assert_eq!(st.master_gain_db, Some(-2.5));
+        assert_eq!(st.peq_bands.len(), 2);
+        assert_eq!(st.peq_bands[0].freq_hz, 100);
+        assert_eq!(st.peq_bands[0].gain_db, 2.0);
+        assert_eq!(st.peq_bands[1].filter_type, PeqFilterType::Hsc);
+    }
+
+    #[tokio::test]
+    async fn set_eq_preset_reloads_peq_bands_and_master_gain_in_transport() {
+        let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let (link, tx_log) = FakeBleRawLink::new(
+            |tx| {
+                let cmd_id = ((tx[3] as u32) << 16) | ((tx[4] as u32) << 8) | (tx[5] as u32);
+                match cmd_id {
+                    cmd::SET_EQ_PRESET => vec![v3_4_rsp(cmd_id, &[160])],
+                    cmd::GET_EQ_MASTER_GAIN => vec![v3_4_rsp(cmd_id, &(-30i16).to_be_bytes())],
+                    cmd::GET_EQ_BAND => vec![v3_4_rsp(
+                        cmd_id,
+                        &[0, 0, 0x00, 0x1e, 0x00, 0x3c, 0x00, 0x47, 0x01],
+                    )],
+                    _ => vec![],
+                }
+            },
+            None,
+        );
+        let ble = BleBtr17Transport::from_raw_link(driver, Box::new(link), false);
+        let outcome = ble
+            .execute(&DeviceCommand::SetEqPreset { id: 160 })
+            .await
+            .unwrap();
+
+        let mut st = DeviceState {
+            transport: Some(TransportKind::Ble),
+            ..Default::default()
+        };
+        outcome.apply_to(&mut st);
+
+        assert_eq!(st.eq_preset, Some(160));
+        assert_eq!(st.master_gain_db, Some(-3.0));
+        assert_eq!(st.peq_bands.len(), 1);
+        assert_eq!(st.peq_bands[0].gain_db, 3.0);
+        assert_eq!(tx_log.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn v3_1_and_legacy_reject_unsupported_commands_without_sending_bytes() {
+        let btr15 = DriverRegistry::global().by_id("fiio-btr15").unwrap();
+        let (link, tx_log) = FakeBleRawLink::new(|_| vec![], None);
+        let ble = BleBtr17Transport::from_raw_link(btr15, Box::new(link), false);
+
+        let err = ble
+            .execute(&DeviceCommand::SetLockscreenButtons { enabled: true })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Protocol(_)));
+        assert!(
+            tx_log.lock().unwrap().is_empty(),
+            "no bytes should be written for unsupported commands"
+        );
+
+        // V3.1 supported setter emits 1-byte cmdId frame (00 1D CC 15 01)
+        let (link2, tx_log2) = FakeBleRawLink::new(
+            |tx| {
+                if tx.len() >= 4 && tx[3] == cmd_v3_1::SET_GAIN {
+                    vec![vec![0x00, 0x1d, 0xcd, cmd_v3_1::SET_GAIN, 0x01]]
+                } else {
+                    vec![]
+                }
+            },
+            None,
+        );
+        let ble2 = BleBtr17Transport::from_raw_link(btr15, Box::new(link2), false);
+        ble2.execute(&DeviceCommand::SetGain {
+            gain: GainLevel::High,
+        })
+        .await
+        .unwrap();
+        assert_eq!(tx_log2.lock().unwrap()[0], vec![0x00, 0x1d, 0xcc, 0x15, 0x01]);
+
+        // Legacy GAIA ACK error surfaces cleanly
+        let btr5 = DriverRegistry::global().by_id("fiio-btr5").unwrap();
+        let (link3, _) = FakeBleRawLink::new(
+            |_| vec![vec![0x00, 0x0a, 0x84, 0x06, 0x01]], // status 0x01 error
+            None,
+        );
+        let ble3 = BleBtr17Transport::from_raw_link(btr5, Box::new(link3), false);
+        let legacy_err = ble3
+            .execute(&DeviceCommand::SetGain {
+                gain: GainLevel::High,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(legacy_err, TransportError::Ble(ref m) if m.contains("0x01")));
+        let _ = cmd_legacy::SET_GAIN;
+    }
+
+    #[tokio::test]
+    async fn qudelix_ble_fails_fast_without_sending_bytes() {
+        let q5k = DriverRegistry::global().by_id("qudelix-5k").unwrap();
+        let (link, tx_log) = FakeBleRawLink::new(|_| vec![], None);
+        let ble = BleBtr17Transport::from_raw_link(q5k, Box::new(link), false);
+        let err = ble.read_full_state().await.unwrap_err();
+        assert!(matches!(
+            err,
+            TransportError::Protocol(ProtocolError::UnsupportedProtocol(ProtocolFamily::Qudelix))
+        ));
+        assert!(tx_log.lock().unwrap().is_empty());
     }
 }

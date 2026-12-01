@@ -1,52 +1,18 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 
 import { AdvancedSettings } from "./AdvancedSettings";
+import { CommitSlider } from "./CommitSlider";
+import { tauriDacClient, type DacClient } from "./dacClient";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { PeqEditor } from "./PeqEditor";
 import { ToggleSwitch } from "./ToggleSwitch";
-import {
-  DEFAULT_SETTINGS,
-  EMPTY_STATE,
-  type AppSettings,
-  type DeviceState,
-  type HeadphoneProfile,
-  type NowPlayingInfo,
-  type ProtocolFamily,
-  type StaticCatalog,
-  type UsbAudioFormat,
-} from "./types";
+import { useDacSession } from "./useDacSession";
+import type { ProtocolFamily } from "./types";
 
 type ActiveTab = "overview" | "equalizer" | "device" | "settings";
 
-function formatCodec(codec: DeviceState["active_codec"]): string {
-  if (!codec) return "—";
-  if (typeof codec === "object") return `#${codec.unknown}`;
-  const map: Record<string, string> = {
-    none: "Idle",
-    sbc: "SBC",
-    aac: "AAC",
-    apt_x: "aptX",
-    apt_x_l_l: "aptX-LL",
-    apt_x_h_d: "aptX-HD",
-    apt_x_adaptive: "aptX Adaptive",
-    ldac: "LDAC",
-    lhdc: "LHDC",
-    apt_x_lossless: "aptX Lossless",
-    lc3: "LC3",
-    apt_x_lite: "aptX Lite",
-  };
-  return map[codec] ?? codec.toUpperCase();
-}
-
-function formatUsbStream(fmt: UsbAudioFormat | null): string {
-  if (!fmt) return "USB Audio";
-  const rate =
-    fmt.sample_rate_hz % 1000 === 0
-      ? `${fmt.sample_rate_hz / 1000} kHz`
-      : `${(fmt.sample_rate_hz / 1000).toFixed(1)} kHz`;
-  return fmt.bit_depth ? `${rate} / ${fmt.bit_depth}-bit` : rate;
+interface AppProps {
+  client?: DacClient;
 }
 
 function formatProtocolLabel(p: ProtocolFamily): string {
@@ -60,111 +26,45 @@ function formatProtocolLabel(p: ProtocolFamily): string {
   return map[p];
 }
 
-export function App() {
+export function App({ client = tauriDacClient }: AppProps = {}) {
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
-  const [state, setState] = useState<DeviceState>(EMPTY_STATE);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [profiles, setProfiles] = useState<HeadphoneProfile[]>([]);
-  const [nowPlaying, setNowPlaying] = useState<NowPlayingInfo | null>(null);
-  const [catalog, setCatalog] = useState<StaticCatalog>({
-    dac_filters: [],
-    eq_presets: [],
-    bt_codec_bits: [],
-    supported_devices: [],
-  });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    invoke<StaticCatalog>("get_catalog").then(setCatalog).catch(() => {});
-    invoke<DeviceState>("get_state").then(setState).catch(() => {});
-    invoke<AppSettings>("get_app_settings").then(setSettings).catch(() => {});
-    invoke<HeadphoneProfile[]>("list_profiles").then(setProfiles).catch(() => {});
-    invoke<NowPlayingInfo | null>("get_now_playing").then(setNowPlaying).catch(() => {});
-
-    let unlistenState: (() => void) | undefined;
-    let unlistenSettings: (() => void) | undefined;
-    let unlistenNowPlaying: (() => void) | undefined;
-
-    listen<DeviceState>("device-state", (event) => {
-      setState(event.payload);
-    }).then((fn) => {
-      unlistenState = fn;
-    });
-
-    listen<AppSettings>("app-settings", (event) => {
-      setSettings(event.payload);
-    }).then((fn) => {
-      unlistenSettings = fn;
-    });
-
-    listen<NowPlayingInfo | null>("now-playing", (event) => {
-      setNowPlaying(event.payload);
-    }).then((fn) => {
-      unlistenNowPlaying = fn;
-    });
-
-    return () => {
-      unlistenState?.();
-      unlistenSettings?.();
-      unlistenNowPlaying?.();
-    };
-  }, []);
-
-  async function runCmd<T>(fn: () => Promise<T>, onOk?: (res: T) => void) {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await fn();
-      onOk?.(res);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function updateSetting(patch: Partial<AppSettings>) {
-    const next = { ...settings, ...patch };
-    setSettings(next);
-    runCmd(() => invoke<AppSettings>("set_app_settings", { settings: next }), setSettings);
-  }
+  const {
+    state,
+    settings,
+    profiles,
+    nowPlaying,
+    catalog,
+    busy,
+    error,
+    setError,
+    setState,
+    setProfiles,
+    runCmd,
+    sendCommand,
+    sendDanger,
+    updateSetting,
+    connect,
+    disconnect,
+    refresh,
+    applyProfile,
+  } = useDacSession(client);
 
   const caps = state.capabilities;
+  const sections = state.display.sections;
   const canControl = state.connected;
   const isUsb = state.connected && state.transport === "usb_hid";
   const maxVol = state.volume_steps === "steps120" ? 120 : 60;
   const pillStatus = state.connected ? "connected" : state.stale ? "stale" : "idle";
 
-  const showPeqTab = !state.connected || !caps || caps.has_peq;
-  const showDeviceTab =
-    !state.connected ||
-    !caps ||
-    caps.has_display ||
-    caps.has_screen_rotation ||
-    caps.has_charge_protection ||
-    caps.has_bt_multipoint ||
-    caps.has_uac_mode ||
-    caps.has_car_mode ||
-    caps.volume_scales.length > 1 ||
-    caps.has_channel_balance ||
-    caps.has_volume_limit ||
-    caps.has_call_tip_volume ||
-    caps.has_distortion_comp ||
-    caps.has_device_rename ||
-    caps.has_bt_codec_mask ||
-    caps.has_idle_power_off ||
-    caps.has_button_mapping ||
-    caps.has_danger_zone;
+  const showPeqTab = sections.peq_tab;
+  const showDeviceTab = sections.device_tab;
 
   useEffect(() => {
     if (activeTab === "equalizer" && !showPeqTab) setActiveTab("overview");
     if (activeTab === "device" && !showDeviceTab) setActiveTab("overview");
   }, [activeTab, showPeqTab, showDeviceTab]);
 
-  const activePresetLabel =
-    catalog.eq_presets.find((p) => p.id === state.eq_preset)?.label ??
-    (state.eq_preset === 0 ? "OFF" : null);
+  const activePresetLabel = state.display.active_eq_preset_label;
 
   const eqBadge =
     state.connected && state.eq_enabled && activePresetLabel && activePresetLabel !== "OFF"
@@ -173,25 +73,15 @@ export function App() {
 
   const usbPresets = catalog.eq_presets.filter((p) => p.custom || p.id === 240);
 
-  const showPlaybackControls =
-    !state.connected ||
-    !caps ||
-    caps.has_volume ||
-    caps.has_gain ||
-    caps.has_dac_filter ||
-    caps.has_eq_switch;
-
-  const showQuickDeviceStrip =
-    state.connected &&
-    caps &&
-    (caps.has_display || caps.has_charge_protection);
+  const showPlaybackControls = sections.overview_audio;
+  const showQuickDeviceStrip = state.connected && sections.quick_device_strip;
 
   function stepVolume(delta: number) {
     if (!canControl || busy || state.volume === null) return;
     const next = Math.min(Math.max(state.volume + delta, 0), maxVol);
     if (next === state.volume) return;
     setState((s) => ({ ...s, volume: next }));
-    runCmd(() => invoke<DeviceState>("set_volume", { value: next }), setState);
+    void sendCommand({ type: "set_volume", value: next });
   }
 
   return (
@@ -205,8 +95,8 @@ export function App() {
               <span className="pill" data-status={pillStatus}>
                 {state.connected
                   ? isUsb
-                    ? `USB · ${formatUsbStream(state.usb_audio_format)}`
-                    : `BLE · ${formatCodec(state.active_codec)}`
+                    ? `USB · ${state.display.usb_stream_label}`
+                    : `BLE · ${state.display.codec_label}`
                   : state.stale
                     ? `${state.model} · Stale${settings.auto_switch ? " · Reconnecting…" : ""}`
                     : "Disconnected"}
@@ -237,21 +127,21 @@ export function App() {
                   <button
                     className="btn btn-primary"
                     disabled={busy}
-                    onClick={() => runCmd(() => invoke<DeviceState>("connect_device", { mode: "auto" }), setState)}
+                    onClick={() => void connect("auto")}
                   >
                     {busy ? "Connecting…" : "Auto Connect"}
                   </button>
                   <button
                     className="btn"
                     disabled={busy}
-                    onClick={() => runCmd(() => invoke<DeviceState>("connect_device", { mode: "ble" }), setState)}
+                    onClick={() => void connect("ble")}
                   >
                     BLE
                   </button>
                   <button
                     className="btn"
                     disabled={busy}
-                    onClick={() => runCmd(() => invoke<DeviceState>("connect_device", { mode: "usb" }), setState)}
+                    onClick={() => void connect("usb")}
                   >
                     USB
                   </button>
@@ -261,14 +151,14 @@ export function App() {
                   <button
                     className="btn btn-ghost"
                     disabled={busy}
-                    onClick={() => runCmd(() => invoke<DeviceState>("refresh_state"), setState)}
+                    onClick={() => void refresh()}
                   >
                     Refresh
                   </button>
                   <button
                     className="btn btn-ghost"
                     disabled={busy}
-                    onClick={() => runCmd(() => invoke<DeviceState>("disconnect_device"), setState)}
+                    onClick={() => void disconnect()}
                   >
                     Disconnect
                   </button>
@@ -392,25 +282,14 @@ export function App() {
                           </button>
                         </div>
                       </div>
-                      <input
-                        type="range"
-                        aria-label="Master Volume"
+                      <CommitSlider
+                        ariaLabel="Master Volume"
                         min={0}
                         max={maxVol}
                         value={state.volume ?? 0}
                         disabled={!canControl || busy}
-                        onChange={(e) => {
-                          const v = Number(e.target.value);
-                          setState((s) => ({ ...s, volume: v }));
-                        }}
-                        onPointerUp={(e) => {
-                          const v = Number((e.target as HTMLInputElement).value);
-                          runCmd(() => invoke<DeviceState>("set_volume", { value: v }), setState);
-                        }}
-                        onKeyUp={(e) => {
-                          const v = Number((e.target as HTMLInputElement).value);
-                          runCmd(() => invoke<DeviceState>("set_volume", { value: v }), setState);
-                        }}
+                        onDraftChange={(value) => setState((s) => ({ ...s, volume: value }))}
+                        onCommit={(value) => void sendCommand({ type: "set_volume", value })}
                       />
                     </div>
                   )}
@@ -423,18 +302,14 @@ export function App() {
                           <button
                             aria-pressed={state.gain === "low"}
                             disabled={!canControl || busy}
-                            onClick={() =>
-                              runCmd(() => invoke<DeviceState>("set_gain", { high: false }), setState)
-                            }
+                            onClick={() => void sendCommand({ type: "set_gain", gain: "low" })}
                           >
                             Low
                           </button>
                           <button
                             aria-pressed={state.gain === "high"}
                             disabled={!canControl || busy}
-                            onClick={() =>
-                              runCmd(() => invoke<DeviceState>("set_gain", { high: true }), setState)
-                            }
+                            onClick={() => void sendCommand({ type: "set_gain", gain: "high" })}
                           >
                             High
                           </button>
@@ -450,10 +325,7 @@ export function App() {
                           disabled={!canControl || busy}
                           value={state.dac_filter ?? 0}
                           onChange={(e) =>
-                            runCmd(
-                              () => invoke<DeviceState>("set_dac_filter", { id: Number(e.target.value) }),
-                              setState,
-                            )
+                            void sendCommand({ type: "set_dac_filter", id: Number(e.target.value) })
                           }
                         >
                           {catalog.dac_filters.map((f) => (
@@ -474,10 +346,7 @@ export function App() {
                             disabled={!canControl || busy}
                             value={state.eq_preset ?? 240}
                             onChange={(e) =>
-                              runCmd(
-                                () => invoke<DeviceState>("set_eq_preset", { id: Number(e.target.value) }),
-                                setState,
-                              )
+                              void sendCommand({ type: "set_eq_preset", id: Number(e.target.value) })
                             }
                           >
                             {catalog.eq_presets.map((p) => (
@@ -491,7 +360,7 @@ export function App() {
                             checked={state.eq_enabled === true}
                             disabled={!canControl || busy}
                             onChange={(enabled) =>
-                              runCmd(() => invoke<DeviceState>("set_eq_enabled", { enabled }), setState)
+                              void sendCommand({ type: "set_eq_enabled", enabled })
                             }
                           />
                         </div>
@@ -504,7 +373,7 @@ export function App() {
                   <div className="card-header">
                     <h2>USB Audio Output</h2>
                     <span className="pill" data-status="connected">
-                      {formatUsbStream(state.usb_audio_format)}
+                      {state.display.usb_stream_label}
                     </span>
                   </div>
                   <div className="row wrap-row">
@@ -515,10 +384,7 @@ export function App() {
                         disabled={busy}
                         value={state.eq_preset ?? 0}
                         onChange={(e) =>
-                          runCmd(
-                            () => invoke<DeviceState>("set_eq_preset", { id: Number(e.target.value) }),
-                            setState,
-                          )
+                          void sendCommand({ type: "set_eq_preset", id: Number(e.target.value) })
                         }
                       >
                         <option value={0}>OFF</option>
@@ -556,9 +422,7 @@ export function App() {
                           className="btn"
                           disabled={!canControl || busy}
                           title={`Apply ${p.name} (Preamp ${p.master_gain_db.toFixed(1)} dB)`}
-                          onClick={() =>
-                            runCmd(() => invoke<DeviceState>("apply_profile", { profile: p }), setState)
-                          }
+                          onClick={() => void applyProfile(p)}
                         >
                           {p.name}
                         </button>
@@ -574,35 +438,14 @@ export function App() {
                     {caps?.has_display && (
                       <div className="quick-slider">
                         <span className="label">Brightness</span>
-                        <input
-                          type="range"
-                          aria-label="Display Brightness"
+                        <CommitSlider
+                          ariaLabel="Display Brightness"
                           min={1}
                           max={5}
-                          step={1}
                           value={state.brightness ?? 2}
                           disabled={!canControl || busy}
-                          onChange={(e) =>
-                            setState((s) => ({ ...s, brightness: Number(e.target.value) }))
-                          }
-                          onPointerUp={(e) =>
-                            runCmd(
-                              () =>
-                                invoke<DeviceState>("set_brightness", {
-                                  level: Number((e.target as HTMLInputElement).value),
-                                }),
-                              setState,
-                            )
-                          }
-                          onKeyUp={(e) =>
-                            runCmd(
-                              () =>
-                                invoke<DeviceState>("set_brightness", {
-                                  level: Number((e.target as HTMLInputElement).value),
-                                }),
-                              setState,
-                            )
-                          }
+                          onDraftChange={(level) => setState((s) => ({ ...s, brightness: level }))}
+                          onCommit={(level) => void sendCommand({ type: "set_brightness", level })}
                         />
                         <span className="tabular label">
                           {state.brightness !== null ? `${state.brightness}/5` : "—"}
@@ -618,10 +461,7 @@ export function App() {
                           checked={state.charge_protection === true}
                           disabled={!canControl || busy}
                           onChange={(enabled) =>
-                            runCmd(
-                              () => invoke<DeviceState>("set_charge_protection", { enabled }),
-                              setState,
-                            )
+                            void sendCommand({ type: "set_charge_protection", enabled })
                           }
                         />
                       </div>
@@ -642,6 +482,7 @@ export function App() {
           {activeTab === "equalizer" && showPeqTab && (
             <div className="view-stack" role="tabpanel" aria-label="Equalizer">
               <PeqEditor
+                client={client}
                 state={state}
                 catalog={catalog}
                 profiles={profiles}
@@ -661,9 +502,9 @@ export function App() {
                 state={state}
                 catalog={catalog}
                 busy={busy}
-                onStateChange={setState}
                 onLocalPatch={(updater) => setState(updater)}
-                runCmd={runCmd}
+                onCommand={sendCommand}
+                onDanger={sendDanger}
               />
             </div>
           )}
@@ -808,6 +649,7 @@ export function App() {
               </article>
 
               <DiagnosticsPanel
+                client={client}
                 inspectorEnabled={settings.protocol_inspector_enabled}
                 onToggleInspector={(protocol_inspector_enabled) =>
                   updateSetting({ protocol_inspector_enabled })

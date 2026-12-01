@@ -3,8 +3,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use dacpilot_protocol::fiio_gaia_v3::cmd;
 use dacpilot_protocol::{
-    inspect_dfu_image, DriverRegistry, GainLevel, ScreenRotation, UacMode, VolumeSteps,
-    BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
+    inspect_dfu_image, DeviceCommand, DriverRegistry, GainLevel, ScreenRotation, UacMode,
+    VolumeSteps,
 };
 use dacpilot_transport::{ActiveTransport, BleBtr17Transport, UsbBtr17Transport};
 
@@ -188,19 +188,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Gain:              {gain:?}");
                 }
                 if let Some(f) = st.dac_filter {
-                    let name = BTR17_DAC_FILTERS
-                        .iter()
-                        .find(|x| x.id == f)
-                        .map(|x| x.name)
-                        .unwrap_or("Unknown");
+                    let name = st.dac_filter_name().unwrap_or("Unknown");
                     println!("  DAC Filter:        [{f}] {name}");
                 }
                 if let Some(eq) = st.eq_enabled {
-                    let preset = st
-                        .eq_preset
-                        .and_then(|id| BTR17_EQ_PRESETS.iter().find(|p| p.id == id))
-                        .map(|p| p.label)
-                        .unwrap_or("?");
+                    let preset = st.eq_preset_label().unwrap_or("?");
                     println!("  EQ:                {} (preset: {preset})", if eq { "ON" } else { "OFF" });
                 }
                 if let Some(b) = st.brightness {
@@ -242,73 +234,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Volume { value } => {
-            transport.set_volume(value).await?;
+            transport.execute(&DeviceCommand::SetVolume { value }).await?;
             println!("Volume set to {value}");
         }
         Commands::Gain { level } => {
-            let g = match level.to_ascii_lowercase().as_str() {
+            let gain = match level.to_ascii_lowercase().as_str() {
                 "low" | "0" => GainLevel::Low,
                 "high" | "1" => GainLevel::High,
                 _ => return Err("expected low or high".into()),
             };
-            transport.set_gain(g).await?;
-            println!("Gain set to {g:?}");
+            transport.execute(&DeviceCommand::SetGain { gain }).await?;
+            println!("Gain set to {gain:?}");
         }
         Commands::Filter { id } => {
-            transport.set_dac_filter(id).await?;
+            transport.execute(&DeviceCommand::SetDacFilter { id }).await?;
             println!("DAC filter set to {id}");
         }
         Commands::Brightness { level } => {
-            transport.set_brightness(level).await?;
+            transport
+                .execute(&DeviceCommand::SetBrightness { level })
+                .await?;
             println!("Brightness set to {level}");
         }
         Commands::Eq { state } => {
-            let on = parse_bool(&state)?;
-            transport.set_eq_enabled(on).await?;
-            println!("EQ set to {}", if on { "ON" } else { "OFF" });
+            let enabled = parse_bool(&state)?;
+            transport
+                .execute(&DeviceCommand::SetEqEnabled { enabled })
+                .await?;
+            println!("EQ set to {}", if enabled { "ON" } else { "OFF" });
         }
         Commands::EqPreset { id } => {
-            transport.set_eq_preset(id).await?;
+            transport.execute(&DeviceCommand::SetEqPreset { id }).await?;
             println!("EQ preset set to {id}");
         }
         Commands::ChargeProtection { state } => {
-            let on = parse_bool(&state)?;
-            transport.set_charge_protection(on).await?;
-            println!("Charge protection set to {}", if on { "ON" } else { "OFF" });
+            let enabled = parse_bool(&state)?;
+            transport
+                .execute(&DeviceCommand::SetChargeProtection { enabled })
+                .await?;
+            println!("Charge protection set to {}", if enabled { "ON" } else { "OFF" });
         }
         Commands::Multipoint { state } => {
-            let on = parse_bool(&state)?;
-            transport.set_bt_multipoint(on).await?;
-            println!("BT Multipoint set to {}", if on { "ON" } else { "OFF" });
+            let enabled = parse_bool(&state)?;
+            transport
+                .execute(&DeviceCommand::SetBtMultipoint { enabled })
+                .await?;
+            println!("BT Multipoint set to {}", if enabled { "ON" } else { "OFF" });
         }
         Commands::Uac { mode } => {
-            let m = match mode {
+            let mode = match mode {
                 1 => UacMode::Uac1,
                 2 => UacMode::Uac2,
                 _ => return Err("expected 1 or 2".into()),
             };
-            transport.set_uac_mode(m).await?;
-            println!("UAC mode set to {m:?}");
+            transport.execute(&DeviceCommand::SetUacMode { mode }).await?;
+            println!("UAC mode set to {mode:?}");
         }
         Commands::Rotation { degrees } => {
-            let r = match degrees {
+            let rotation = match degrees {
                 0 => ScreenRotation::Deg0,
                 90 => ScreenRotation::Deg90,
                 180 => ScreenRotation::Deg180,
                 270 => ScreenRotation::Deg270,
                 _ => return Err("expected 0, 90, 180, or 270".into()),
             };
-            transport.set_screen_rotation(r).await?;
-            println!("Screen rotation set to {r:?}");
+            transport
+                .execute(&DeviceCommand::SetScreenRotation { rotation })
+                .await?;
+            println!("Screen rotation set to {rotation:?}");
         }
         Commands::VolumeSteps { steps } => {
-            let s = match steps {
+            let steps = match steps {
                 60 => VolumeSteps::Steps60,
                 120 => VolumeSteps::Steps120,
                 _ => return Err("expected 60 or 120".into()),
             };
-            transport.set_volume_steps(s).await?;
-            println!("Volume steps set to {s:?}");
+            transport
+                .execute(&DeviceCommand::SetVolumeSteps { steps })
+                .await?;
+            println!("Volume steps set to {steps:?}");
         }
         Commands::Devices | Commands::InspectDfu { .. } => unreachable!(),
         Commands::InspectBle => {

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::driver::DeviceCapabilities;
+use crate::driver::{DeviceCapabilities, DeviceSections, DriverRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -282,6 +282,16 @@ impl UsbAudioFormat {
     }
 }
 
+/// Canonical presentation labels & section visibility derived from `DeviceState` and its active driver.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceDisplay {
+    pub codec_label: String,
+    pub usb_stream_label: String,
+    pub active_eq_preset_label: Option<String>,
+    pub dac_filter_name: Option<String>,
+    pub sections: DeviceSections,
+}
+
 /// Device-agnostic snapshot of a connected DAC/AMP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
@@ -347,17 +357,22 @@ pub struct DeviceState {
     pub bt_codecs_mask: Option<u8>,
     #[serde(default)]
     pub bt_codecs_supported_mask: Option<u8>,
+    /// Canonical derived presentation labels and section visibility flags.
+    #[serde(default)]
+    pub display: DeviceDisplay,
 }
 
 impl DeviceState {
-    /// Resolve the active EQ preset label taking transport semantics into account.
-    /// On USB HID, preset `0` means UAC PEQ OFF; on BLE, preset `0` is Jazz.
+    /// Resolve the active EQ preset label via the active driver, honoring transport semantics.
+    /// On USB HID, preset `0` means UAC PEQ OFF; on BLE, preset `0` is the first built-in preset.
     pub fn eq_preset_label(&self) -> Option<&'static str> {
         let id = self.eq_preset?;
         if self.transport == Some(TransportKind::UsbHid) && id == 0 {
             return Some("OFF");
         }
-        BTR17_EQ_PRESETS
+        let driver = DriverRegistry::global().resolve_or_default(self.driver_id.as_deref());
+        driver
+            .eq_presets()
             .iter()
             .find(|p| p.id == id)
             .map(|p| p.label)
@@ -365,10 +380,65 @@ impl DeviceState {
 
     pub fn dac_filter_name(&self) -> Option<&'static str> {
         let id = self.dac_filter?;
-        BTR17_DAC_FILTERS
+        let driver = DriverRegistry::global().resolve_or_default(self.driver_id.as_deref());
+        driver
+            .dac_filters()
             .iter()
             .find(|f| f.id == id)
             .map(|f| f.name)
+    }
+
+    /// Recompute `display` labels & capability section visibility from current state fields.
+    pub fn sync_derived(&mut self) {
+        let codec_label = match self.active_codec {
+            None => "—".to_string(),
+            Some(BluetoothCodec::None) => "Idle".to_string(),
+            Some(BluetoothCodec::Unknown(code)) => format!("#{code}"),
+            Some(other) => other.label().to_string(),
+        };
+        let usb_stream_label = self
+            .usb_audio_format
+            .as_ref()
+            .map(UsbAudioFormat::compact_label)
+            .unwrap_or_else(|| "USB Audio".to_string());
+        let active_eq_preset_label = self
+            .eq_preset_label()
+            .map(str::to_string)
+            .or_else(|| self.eq_preset.map(|id| format!("#{id}")));
+        let dac_filter_name = self.dac_filter_name().map(str::to_string);
+        let sections = if !self.connected {
+            DeviceSections {
+                overview_audio: true,
+                quick_device_strip: false,
+                peq_tab: true,
+                device_tab: true,
+                display_power_card: true,
+                audio_card: true,
+                bt_buttons_card: true,
+                danger_zone: true,
+            }
+        } else {
+            self.capabilities
+                .as_ref()
+                .map(DeviceCapabilities::sections)
+                .unwrap_or(DeviceSections {
+                    overview_audio: true,
+                    quick_device_strip: false,
+                    peq_tab: true,
+                    device_tab: true,
+                    display_power_card: true,
+                    audio_card: true,
+                    bt_buttons_card: true,
+                    danger_zone: true,
+                })
+        };
+        self.display = DeviceDisplay {
+            codec_label,
+            usb_stream_label,
+            active_eq_preset_label,
+            dac_filter_name,
+            sections,
+        };
     }
 
     /// Short device identifier for menu bar title (e.g. `BTR17`).
@@ -469,6 +539,7 @@ impl DeviceState {
     pub fn mark_stale(&mut self) {
         self.connected = false;
         self.stale = !self.model.is_empty();
+        self.sync_derived();
     }
 }
 
@@ -537,15 +608,35 @@ mod tests {
         assert_eq!(usb.eq_preset_label(), Some("USER1"));
         assert_eq!(usb.tray_title(), "BTR17 USB · USER1 · 96 kHz");
 
-        let usb_off = DeviceState {
+        let mut usb_off = DeviceState {
             connected: true,
             transport: Some(TransportKind::UsbHid),
             model: "FiiO BTR17".into(),
+            capabilities: Some(crate::DeviceCapabilities::btr17_usb()),
             eq_preset: Some(0),
             eq_enabled: Some(false),
             ..Default::default()
         };
+        usb_off.sync_derived();
         assert_eq!(usb_off.eq_preset_label(), Some("OFF"));
+        assert_eq!(usb_off.display.active_eq_preset_label.as_deref(), Some("OFF"));
+        assert!(!usb_off.display.sections.device_tab);
+        assert!(usb_off.display.sections.peq_tab);
         assert_eq!(usb_off.tray_title(), "BTR17 USB · EQ OFF");
+
+        let mut ble_jazz = DeviceState {
+            connected: true,
+            transport: Some(TransportKind::Ble),
+            model: "FiiO BTR17".into(),
+            capabilities: Some(crate::DeviceCapabilities::btr17_ble()),
+            eq_preset: Some(0),
+            eq_enabled: Some(true),
+            active_codec: Some(BluetoothCodec::AptXHD),
+            ..Default::default()
+        };
+        ble_jazz.sync_derived();
+        assert_eq!(ble_jazz.display.active_eq_preset_label.as_deref(), Some("Jazz"));
+        assert_eq!(ble_jazz.display.codec_label, "aptX-HD");
+        assert!(ble_jazz.display.sections.device_tab);
     }
 }

@@ -1,0 +1,98 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+import type {
+  AppSettings,
+  DangerAction,
+  DeviceCatalog,
+  DeviceCommand,
+  DeviceState,
+  DfuReport,
+  HeadphoneProfile,
+  NowPlayingInfo,
+  PeqProfileData,
+  TraceEntry,
+} from "./types";
+
+export type ConnectMode = "auto" | "ble" | "usb";
+
+/**
+ * Typed frontend seam isolating all Tauri IPC calls and event subscriptions.
+ * Production uses `createTauriDacClient()`; Vitest tests inject an in-memory adapter.
+ */
+export interface DacClient {
+  getCatalog(): Promise<DeviceCatalog>;
+  getState(): Promise<DeviceState>;
+  getAppSettings(): Promise<AppSettings>;
+  setAppSettings(settings: AppSettings): Promise<AppSettings>;
+  connectDevice(mode: ConnectMode): Promise<DeviceState>;
+  disconnectDevice(): Promise<DeviceState>;
+  refreshState(): Promise<DeviceState>;
+  executeCommand(command: DeviceCommand): Promise<DeviceState>;
+  dangerAction(action: DangerAction, confirmToken: "CONFIRM"): Promise<DeviceState>;
+  listProfiles(): Promise<HeadphoneProfile[]>;
+  saveProfile(profile: HeadphoneProfile): Promise<HeadphoneProfile[]>;
+  deleteProfile(id: string): Promise<HeadphoneProfile[]>;
+  applyProfile(profile: HeadphoneProfile): Promise<DeviceState>;
+  parseAutoEq(text: string, name: string): Promise<PeqProfileData>;
+  exportAutoEq(profile: PeqProfileData): Promise<string>;
+  parsePeqJson(json: string, name: string): Promise<PeqProfileData>;
+  exportPeqJson(profile: PeqProfileData): Promise<string>;
+  getNowPlaying(): Promise<NowPlayingInfo | null>;
+  getProtocolTrace(): Promise<TraceEntry[]>;
+  clearProtocolTrace(): Promise<void>;
+  exportProtocolTrace(): Promise<string>;
+  inspectDfuBytes(bytes: number[]): Promise<DfuReport>;
+  onDeviceState(cb: (state: DeviceState) => void): Promise<() => void>;
+  onAppSettings(cb: (settings: AppSettings) => void): Promise<() => void>;
+  onNowPlaying(cb: (info: NowPlayingInfo | null) => void): Promise<() => void>;
+  onProtocolTrace(cb: (entry: TraceEntry) => void): Promise<() => void>;
+}
+
+export function createTauriDacClient(): DacClient {
+  return {
+    getCatalog: () => invoke<DeviceCatalog>("get_catalog"),
+    getState: () => invoke<DeviceState>("get_state"),
+    getAppSettings: () => invoke<AppSettings>("get_app_settings"),
+    setAppSettings: (settings) => invoke<AppSettings>("set_app_settings", { settings }),
+    connectDevice: (mode) => invoke<DeviceState>("connect_device", { mode }),
+    disconnectDevice: () => invoke<DeviceState>("disconnect_device"),
+    refreshState: () => invoke<DeviceState>("refresh_state"),
+    executeCommand: (command) => invoke<DeviceState>("execute_device_command", { command }),
+    dangerAction: (action, confirmToken) =>
+      invoke<DeviceState>("danger_action", { action, confirmToken }),
+    listProfiles: () => invoke<HeadphoneProfile[]>("list_profiles"),
+    saveProfile: (profile) => invoke<HeadphoneProfile[]>("save_profile", { profile }),
+    deleteProfile: (id) => invoke<HeadphoneProfile[]>("delete_profile", { id }),
+    applyProfile: (profile) => invoke<DeviceState>("apply_profile", { profile }),
+    parseAutoEq: (text, name) => invoke<PeqProfileData>("parse_autoeq_text", { text, name }),
+    exportAutoEq: (profile) => invoke<string>("export_autoeq_text", { profile }),
+    parsePeqJson: (json, name) => invoke<PeqProfileData>("parse_peq_json_text", { json, name }),
+    exportPeqJson: (profile) => invoke<string>("export_peq_json_text", { profile }),
+    getNowPlaying: () => invoke<NowPlayingInfo | null>("get_now_playing"),
+    getProtocolTrace: () => invoke<TraceEntry[]>("get_protocol_trace"),
+    clearProtocolTrace: () => invoke<void>("clear_protocol_trace"),
+    exportProtocolTrace: () => invoke<string>("export_protocol_trace"),
+    inspectDfuBytes: (bytes) => invoke<DfuReport>("inspect_dfu_bytes", { bytes }),
+    onDeviceState: (cb) => listen<DeviceState>("device-state", (e) => cb(e.payload)),
+    onAppSettings: (cb) => listen<AppSettings>("app-settings", (e) => cb(e.payload)),
+    onNowPlaying: (cb) => listen<NowPlayingInfo | null>("now-playing", (e) => cb(e.payload)),
+    onProtocolTrace: (cb) => listen<TraceEntry>("protocol-trace", (e) => cb(e.payload)),
+  };
+}
+
+export const tauriDacClient: DacClient = createTauriDacClient();
+
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mime = "text/plain;charset=utf-8",
+) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
