@@ -53,3 +53,17 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 - Write colors in `oklch()` (hue `none` for grays/white/black) with `light-dark()` tokens and `color-mix(in oklch, ...)`.
 - Use CSS logical properties (`inline`/`block`), fluid `clamp()` tokens, `:focus-visible` outlines, `:active` feedback, `overflow: clip`, and gate `:hover` inside `@media (hover: hover) and (pointer: fine)`.
 - Use `ToggleSwitch` (`role="switch"`) for binary ON/OFF settings; reserve `.segmented` controls for multi-option choices (e.g., Gain, Volume Steps, Screen Rotation, UAC Mode).
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in GitHub Issues for `maciekb/dacpilot`. See [issue-tracker.md](docs/agents/issue-tracker.md) when working with tickets.
+
+### Triage labels
+
+DacPilot uses the five default Matt Pocock triage labels. See [triage-labels.md](docs/agents/triage-labels.md) when assigning triage labels.
+
+### Domain docs
+
+DacPilot uses a single-context layout with a root `GLOSSARY.md` and `docs/adr/`. See [domain.md](docs/agents/domain.md) before exploring the domain.
