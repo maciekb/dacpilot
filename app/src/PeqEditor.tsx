@@ -70,8 +70,12 @@ export function PeqEditor({
 }: PeqEditorProps) {
   const isBle = state.connected && state.transport === "ble";
   const isUsb = state.connected && state.transport === "usb_hid";
+  const caps = state.capabilities;
+  const supportsPeq = caps ? caps.has_peq : true;
+  const needsSaveToDac = caps ? caps.peq_needs_save_to_dac : isUsb;
   const canEdit =
     state.connected &&
+    supportsPeq &&
     ((isUsb && state.eq_preset !== 0 && state.eq_preset !== 240) || isBle);
 
   const bands = useMemo(
@@ -362,7 +366,7 @@ export function PeqEditor({
             </button>
           )}
 
-          {isUsb && (
+          {needsSaveToDac && (
             <button
               className="btn btn-primary"
               disabled={!canEdit || busy}

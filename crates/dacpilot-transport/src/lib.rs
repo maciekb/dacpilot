@@ -6,14 +6,15 @@ pub mod watcher;
 use std::time::Duration;
 
 use dacpilot_protocol::{
-    DeviceState, GainLevel, PeqBand, ScreenRotation, TransportKind, UacMode, VolumeSteps,
+    DeviceCapabilities, DeviceDriver, DeviceState, GainLevel, PeqBand, ScreenRotation,
+    TransportKind, UacMode, VolumeSteps,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 
-pub use ble::BleBtr17Transport;
+pub use ble::{BleBtr17Transport, BleTransport};
 pub use os_audio::{query_btr17_usb_audio_format, query_usb_audio_format};
-pub use usb::UsbBtr17Transport;
+pub use usb::{UsbBtr17Transport, UsbHidTransport};
 pub use watcher::{DeviceWatcher, ReconnectBackoff, WatchEvent};
 
 #[derive(Debug, Error)]
@@ -40,6 +41,20 @@ impl ActiveTransport {
         match self {
             Self::Ble(_) => TransportKind::Ble,
             Self::Usb(_) => TransportKind::UsbHid,
+        }
+    }
+
+    pub fn driver(&self) -> &'static dyn DeviceDriver {
+        match self {
+            Self::Ble(b) => b.driver(),
+            Self::Usb(u) => u.driver(),
+        }
+    }
+
+    pub fn capabilities(&self) -> DeviceCapabilities {
+        match self {
+            Self::Ble(b) => b.capabilities(),
+            Self::Usb(u) => u.capabilities(),
         }
     }
 
@@ -96,21 +111,21 @@ impl ActiveTransport {
     pub async fn set_volume(&self, vol: u8) -> Result<(), TransportError> {
         match self {
             Self::Ble(b) => b.set_volume(vol).await,
-            Self::Usb(_) => Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid)),
+            Self::Usb(u) => u.set_volume(vol),
         }
     }
 
     pub async fn set_gain(&self, gain: GainLevel) -> Result<(), TransportError> {
         match self {
             Self::Ble(b) => b.set_gain(gain).await,
-            Self::Usb(_) => Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid)),
+            Self::Usb(u) => u.set_gain(gain),
         }
     }
 
     pub async fn set_dac_filter(&self, filter_id: u8) -> Result<(), TransportError> {
         match self {
             Self::Ble(b) => b.set_dac_filter(filter_id).await,
-            Self::Usb(_) => Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid)),
+            Self::Usb(u) => u.set_dac_filter(filter_id),
         }
     }
 
@@ -131,7 +146,7 @@ impl ActiveTransport {
     pub async fn set_brightness(&self, level: u8) -> Result<(), TransportError> {
         match self {
             Self::Ble(b) => b.set_brightness(level).await,
-            Self::Usb(_) => Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid)),
+            Self::Usb(u) => u.set_brightness(level),
         }
     }
 
@@ -166,7 +181,7 @@ impl ActiveTransport {
     pub async fn set_uac_mode(&self, mode: UacMode) -> Result<(), TransportError> {
         match self {
             Self::Ble(b) => b.set_uac_mode(mode).await,
-            Self::Usb(_) => Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid)),
+            Self::Usb(u) => u.set_uac_mode(mode),
         }
     }
 
@@ -215,7 +230,7 @@ impl ActiveTransport {
     pub async fn set_channel_balance(&self, db: i8) -> Result<(), TransportError> {
         match self {
             Self::Ble(b) => b.set_channel_balance(db).await,
-            Self::Usb(_) => Err(TransportError::UnsupportedOnTransport(TransportKind::UsbHid)),
+            Self::Usb(u) => u.set_channel_balance(db),
         }
     }
 

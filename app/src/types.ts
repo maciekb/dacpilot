@@ -4,6 +4,54 @@ export type VolumeSteps = "steps60" | "steps120";
 export type UacMode = "uac1" | "uac2";
 export type ScreenRotation = "deg0" | "deg90" | "deg180" | "deg270";
 export type PeqFilterType = "pk" | "lsc" | "hsc";
+export type ProtocolFamily =
+  | "fiio_gaia_v3_4"
+  | "fiio_gaia_v3_1"
+  | "fiio_usb_hid"
+  | "fiio_gaia_legacy"
+  | "qudelix";
+
+export interface DeviceCapabilities {
+  supports_ble: boolean;
+  supports_usb_hid: boolean;
+  has_battery: boolean;
+  has_bluetooth_codec: boolean;
+  has_usb_audio_stream: boolean;
+  has_volume: boolean;
+  volume_scales: number[];
+  has_volume_limit: boolean;
+  has_call_tip_volume: boolean;
+  has_channel_balance: boolean;
+  has_gain: boolean;
+  has_dac_filter: boolean;
+  has_distortion_comp: boolean;
+  has_eq_switch: boolean;
+  has_peq: boolean;
+  peq_bands: number;
+  peq_needs_save_to_dac: boolean;
+  has_display: boolean;
+  has_screen_rotation: boolean;
+  has_charge_protection: boolean;
+  has_car_mode: boolean;
+  has_uac_mode: boolean;
+  has_bt_multipoint: boolean;
+  has_bt_codec_mask: boolean;
+  has_button_mapping: boolean;
+  has_device_rename: boolean;
+  has_idle_power_off: boolean;
+  has_danger_zone: boolean;
+}
+
+export interface SupportedDeviceInfo {
+  id: string;
+  vendor: string;
+  model: string;
+  ble_protocol: ProtocolFamily | null;
+  usb_protocol: ProtocolFamily | null;
+  usb_vid: number | null;
+  usb_pid: number | null;
+  verified_on_hardware: boolean;
+}
 
 export interface PeqBand {
   index: number;
@@ -38,6 +86,8 @@ export interface UsbAudioFormat {
 export interface DeviceState {
   connected: boolean;
   stale: boolean;
+  driver_id: string | null;
+  capabilities: DeviceCapabilities | null;
   transport: TransportKind | null;
   model: string;
   device_name: string | null;
@@ -89,11 +139,14 @@ export interface StaticCatalog {
   dac_filters: { id: number; name: string }[];
   eq_presets: { id: number; label: string; custom: boolean }[];
   bt_codec_bits: { bit: number; label: string }[];
+  supported_devices: SupportedDeviceInfo[];
 }
 
 export const EMPTY_STATE: DeviceState = {
   connected: false,
   stale: false,
+  driver_id: null,
+  capabilities: null,
   transport: null,
   model: "No device",
   device_name: null,

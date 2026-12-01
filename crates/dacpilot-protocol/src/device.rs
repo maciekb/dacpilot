@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::driver::DeviceCapabilities;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportKind {
@@ -287,6 +289,12 @@ pub struct DeviceState {
     /// True when the transport disconnected and the displayed fields are the last known values.
     #[serde(default)]
     pub stale: bool,
+    /// Registry ID of the matched `DeviceDriver` (e.g. `"fiio-btr17"`, `"fiio-ka17"`).
+    #[serde(default)]
+    pub driver_id: Option<String>,
+    /// Active capabilities for the detected model + transport (drives dynamic UI & tray).
+    #[serde(default)]
+    pub capabilities: Option<DeviceCapabilities>,
     pub transport: Option<TransportKind>,
     pub model: String,
     pub device_name: Option<String>,

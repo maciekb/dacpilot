@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dacpilot_protocol::{
-    DeviceState, GainLevel, TransportKind, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
+    DeviceCapabilities, DeviceState, GainLevel, TransportKind, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
 };
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -12,27 +12,51 @@ use crate::settings::AppSettings;
 
 pub const TRAY_ID: &str = "dacpilot-tray";
 
+/// Structural key that determines when the native tray menu needs a rebuild.
+/// Routine telemetry updates keep the same key and mutate existing items in-place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrayLayoutMode {
-    Disconnected,
-    ConnectedBle,
-    ConnectedUsb,
+struct TrayLayoutKey {
+    connected: bool,
+    is_usb: bool,
+    has_volume: bool,
+    has_gain: bool,
+    has_dac_filter: bool,
+    has_eq: bool,
 }
 
-impl TrayLayoutMode {
+impl TrayLayoutKey {
     fn from_state(state: &DeviceState) -> Self {
         if !state.connected {
-            Self::Disconnected
-        } else if state.transport == Some(TransportKind::UsbHid) {
-            Self::ConnectedUsb
-        } else {
-            Self::ConnectedBle
+            return Self {
+                connected: false,
+                is_usb: false,
+                has_volume: false,
+                has_gain: false,
+                has_dac_filter: false,
+                has_eq: false,
+            };
+        }
+        let is_usb = state.transport == Some(TransportKind::UsbHid);
+        let caps = state.capabilities.clone().unwrap_or_else(|| {
+            if is_usb {
+                DeviceCapabilities::btr17_usb()
+            } else {
+                DeviceCapabilities::btr17_ble()
+            }
+        });
+        Self {
+            connected: true,
+            is_usb,
+            has_volume: caps.has_volume,
+            has_gain: caps.has_gain,
+            has_dac_filter: caps.has_dac_filter,
+            has_eq: caps.has_peq || caps.has_eq_switch,
         }
     }
 }
 
 struct TrayHandles {
-    mode: TrayLayoutMode,
+    layout: TrayLayoutKey,
     last_title: String,
     last_tooltip: String,
     last_status_text: String,
@@ -79,7 +103,7 @@ fn build_tray_menu(
     state: &DeviceState,
     settings: &AppSettings,
 ) -> tauri::Result<(Menu<Wry>, TrayHandles)> {
-    let mode = TrayLayoutMode::from_state(state);
+    let layout = TrayLayoutKey::from_state(state);
     let menu = Menu::new(app)?;
 
     let status_text = format_status_text(state);
@@ -95,12 +119,12 @@ fn build_tray_menu(
     let mut dac_filters = Vec::new();
     let vol_text = format_volume_text(state);
 
-    match mode {
-        TrayLayoutMode::ConnectedBle => {
-            let refresh_item =
-                MenuItem::with_id(app, "refresh", "Refresh Telemetry", true, None::<&str>)?;
-            menu.append(&refresh_item)?;
+    if layout.connected {
+        let refresh_item =
+            MenuItem::with_id(app, "refresh", "Refresh Telemetry", true, None::<&str>)?;
+        menu.append(&refresh_item)?;
 
+        if layout.has_volume {
             let vol_label = MenuItem::with_id(app, "vol:info", &vol_text, false, None::<&str>)?;
             let vol_up = MenuItem::with_id(app, "vol:up", "Volume +5", true, None::<&str>)?;
             let vol_down = MenuItem::with_id(app, "vol:down", "Volume -5", true, None::<&str>)?;
@@ -109,8 +133,13 @@ fn build_tray_menu(
             menu.append(&vol_up)?;
             menu.append(&vol_down)?;
             vol_info_item = Some(vol_label);
+        }
 
-            // Gain submenu
+        if layout.has_gain || layout.has_eq || layout.has_dac_filter {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+
+        if layout.has_gain {
             let gain_menu = Submenu::new(app, "Gain", true)?;
             let low = CheckMenuItem::with_id(
                 app,
@@ -130,57 +159,98 @@ fn build_tray_menu(
             )?;
             gain_menu.append(&low)?;
             gain_menu.append(&high)?;
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
             menu.append(&gain_menu)?;
             gain_low = Some(low);
             gain_high = Some(high);
+        }
 
-            // EQ Preset submenu (BLE: OFF + USER1..10 + Factory + Bypass)
-            let eq_menu = Submenu::new(app, "EQ Preset", true)?;
-            let off_item = CheckMenuItem::with_id(
-                app,
-                "eq:off",
-                "OFF",
-                true,
-                state.eq_enabled == Some(false),
-                None::<&str>,
-            )?;
-            eq_menu.append(&off_item)?;
-            eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
-            eq_off = Some(off_item);
-
-            for preset in BTR17_EQ_PRESETS.iter().filter(|p| p.custom) {
-                let checked =
-                    state.eq_enabled != Some(false) && state.eq_preset == Some(preset.id);
-                let item = CheckMenuItem::with_id(
+        if layout.has_eq {
+            if layout.is_usb {
+                let eq_menu = Submenu::new(app, "USB PEQ Preset", true)?;
+                let off_item = CheckMenuItem::with_id(
                     app,
-                    format!("eq:preset:{}", preset.id),
-                    preset.label,
+                    "eq:preset:0",
+                    "OFF",
                     true,
-                    checked,
+                    state.eq_preset == Some(0),
                     None::<&str>,
                 )?;
-                eq_menu.append(&item)?;
-                eq_presets.push((preset.id, item));
-            }
-            eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
-            for preset in BTR17_EQ_PRESETS.iter().filter(|p| !p.custom) {
-                let checked =
-                    state.eq_enabled != Some(false) && state.eq_preset == Some(preset.id);
-                let item = CheckMenuItem::with_id(
+                eq_menu.append(&off_item)?;
+                eq_presets.push((0, off_item));
+                eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+                for preset in BTR17_EQ_PRESETS.iter().filter(|p| p.custom) {
+                    let item = CheckMenuItem::with_id(
+                        app,
+                        format!("eq:preset:{}", preset.id),
+                        preset.label,
+                        true,
+                        state.eq_preset == Some(preset.id),
+                        None::<&str>,
+                    )?;
+                    eq_menu.append(&item)?;
+                    eq_presets.push((preset.id, item));
+                }
+                eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
+                let bypass = CheckMenuItem::with_id(
                     app,
-                    format!("eq:preset:{}", preset.id),
-                    preset.label,
+                    "eq:preset:240",
+                    "Bypass",
                     true,
-                    checked,
+                    state.eq_preset == Some(240),
                     None::<&str>,
                 )?;
-                eq_menu.append(&item)?;
-                eq_presets.push((preset.id, item));
-            }
-            menu.append(&eq_menu)?;
+                eq_menu.append(&bypass)?;
+                eq_presets.push((240, bypass));
+                menu.append(&eq_menu)?;
+            } else {
+                let eq_menu = Submenu::new(app, "EQ Preset", true)?;
+                let off_item = CheckMenuItem::with_id(
+                    app,
+                    "eq:off",
+                    "OFF",
+                    true,
+                    state.eq_enabled == Some(false),
+                    None::<&str>,
+                )?;
+                eq_menu.append(&off_item)?;
+                eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
+                eq_off = Some(off_item);
 
-            // DAC Filter submenu
+                for preset in BTR17_EQ_PRESETS.iter().filter(|p| p.custom) {
+                    let checked =
+                        state.eq_enabled != Some(false) && state.eq_preset == Some(preset.id);
+                    let item = CheckMenuItem::with_id(
+                        app,
+                        format!("eq:preset:{}", preset.id),
+                        preset.label,
+                        true,
+                        checked,
+                        None::<&str>,
+                    )?;
+                    eq_menu.append(&item)?;
+                    eq_presets.push((preset.id, item));
+                }
+                eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
+                for preset in BTR17_EQ_PRESETS.iter().filter(|p| !p.custom) {
+                    let checked =
+                        state.eq_enabled != Some(false) && state.eq_preset == Some(preset.id);
+                    let item = CheckMenuItem::with_id(
+                        app,
+                        format!("eq:preset:{}", preset.id),
+                        preset.label,
+                        true,
+                        checked,
+                        None::<&str>,
+                    )?;
+                    eq_menu.append(&item)?;
+                    eq_presets.push((preset.id, item));
+                }
+                menu.append(&eq_menu)?;
+            }
+        }
+
+        if layout.has_dac_filter {
             let filter_menu = Submenu::new(app, "DAC Filter (ESS)", true)?;
             for f in BTR17_DAC_FILTERS {
                 let item = CheckMenuItem::with_id(
@@ -195,84 +265,32 @@ fn build_tray_menu(
                 dac_filters.push((f.id, item));
             }
             menu.append(&filter_menu)?;
-
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            let disconnect_item =
-                MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
-            menu.append(&disconnect_item)?;
         }
-        TrayLayoutMode::ConnectedUsb => {
-            let refresh_item =
-                MenuItem::with_id(app, "refresh", "Refresh Telemetry", true, None::<&str>)?;
-            menu.append(&refresh_item)?;
 
-            // USB HID UAC PEQ Preset submenu (0 = OFF, 160..169 = USER1..10, 240 = Bypass)
-            let eq_menu = Submenu::new(app, "USB PEQ Preset", true)?;
-            let off_item = CheckMenuItem::with_id(
-                app,
-                "eq:preset:0",
-                "OFF",
-                true,
-                state.eq_preset == Some(0),
-                None::<&str>,
-            )?;
-            eq_menu.append(&off_item)?;
-            eq_presets.push((0, off_item));
-            eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
-
-            for preset in BTR17_EQ_PRESETS.iter().filter(|p| p.custom) {
-                let item = CheckMenuItem::with_id(
-                    app,
-                    format!("eq:preset:{}", preset.id),
-                    preset.label,
-                    true,
-                    state.eq_preset == Some(preset.id),
-                    None::<&str>,
-                )?;
-                eq_menu.append(&item)?;
-                eq_presets.push((preset.id, item));
-            }
-            eq_menu.append(&PredefinedMenuItem::separator(app)?)?;
-            let bypass = CheckMenuItem::with_id(
-                app,
-                "eq:preset:240",
-                "Bypass",
-                true,
-                state.eq_preset == Some(240),
-                None::<&str>,
-            )?;
-            eq_menu.append(&bypass)?;
-            eq_presets.push((240, bypass));
-
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            menu.append(&eq_menu)?;
-
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            let disconnect_item =
-                MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
-            menu.append(&disconnect_item)?;
-        }
-        TrayLayoutMode::Disconnected => {
-            let auto_connect = MenuItem::with_id(
-                app,
-                "connect:auto",
-                "Auto Connect (USB / BLE)",
-                true,
-                None::<&str>,
-            )?;
-            let ble_connect = MenuItem::with_id(
-                app,
-                "connect:ble",
-                "Connect Bluetooth (BLE)",
-                true,
-                None::<&str>,
-            )?;
-            let usb_connect =
-                MenuItem::with_id(app, "connect:usb", "Connect USB HID", true, None::<&str>)?;
-            menu.append(&auto_connect)?;
-            menu.append(&ble_connect)?;
-            menu.append(&usb_connect)?;
-        }
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        let disconnect_item =
+            MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
+        menu.append(&disconnect_item)?;
+    } else {
+        let auto_connect = MenuItem::with_id(
+            app,
+            "connect:auto",
+            "Auto Connect (USB / BLE)",
+            true,
+            None::<&str>,
+        )?;
+        let ble_connect = MenuItem::with_id(
+            app,
+            "connect:ble",
+            "Connect Bluetooth (BLE)",
+            true,
+            None::<&str>,
+        )?;
+        let usb_connect =
+            MenuItem::with_id(app, "connect:usb", "Connect USB HID", true, None::<&str>)?;
+        menu.append(&auto_connect)?;
+        menu.append(&ble_connect)?;
+        menu.append(&usb_connect)?;
     }
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -314,7 +332,7 @@ fn build_tray_menu(
     menu.append(&quit_item)?;
 
     let handles = TrayHandles {
-        mode,
+        layout,
         last_title: state.tray_title(),
         last_tooltip: state.tray_tooltip(),
         last_status_text: status_text,
@@ -342,16 +360,15 @@ fn sync_checked(item: &CheckMenuItem<Wry>, checked: bool) {
 
 /// Update tray title, tooltip, and menu items.
 ///
-/// Crucially, `tray.set_menu(...)` is only called when the connection mode changes
-/// (`Disconnected` ↔ `BLE` ↔ `USB`). Routine telemetry updates mutate existing
-/// menu items in-place via `set_text`/`set_checked` so an open macOS menu bar dropdown
-/// is never dismissed or stripped of focus during live polling.
+/// `tray.set_menu(...)` is only called when `TrayLayoutKey` changes (e.g. connect/disconnect
+/// or switching device/transport capabilities). Routine telemetry updates mutate existing
+/// items in-place so an open macOS menu bar dropdown never loses focus.
 pub fn update_tray(app: &AppHandle, state: &DeviceState, settings: &AppSettings) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
 
-    let target_mode = TrayLayoutMode::from_state(state);
+    let target_layout = TrayLayoutKey::from_state(state);
     let title = state.tray_title();
     let tooltip = state.tray_tooltip();
 
@@ -361,7 +378,7 @@ pub fn update_tray(app: &AppHandle, state: &DeviceState, settings: &AppSettings)
 
     let needs_rebuild = store
         .as_ref()
-        .map(|h| h.mode != target_mode)
+        .map(|h| h.layout != target_layout)
         .unwrap_or(true);
 
     if needs_rebuild {
@@ -413,12 +430,12 @@ pub fn update_tray(app: &AppHandle, state: &DeviceState, settings: &AppSettings)
     }
 
     for (preset_id, item) in &handles.eq_presets {
-        let checked = match target_mode {
-            TrayLayoutMode::ConnectedBle => {
-                state.eq_enabled != Some(false) && state.eq_preset == Some(*preset_id)
-            }
-            TrayLayoutMode::ConnectedUsb => state.eq_preset == Some(*preset_id),
-            TrayLayoutMode::Disconnected => false,
+        let checked = if !target_layout.connected {
+            false
+        } else if target_layout.is_usb {
+            state.eq_preset == Some(*preset_id)
+        } else {
+            state.eq_enabled != Some(false) && state.eq_preset == Some(*preset_id)
         };
         sync_checked(item, checked);
     }

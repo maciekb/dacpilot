@@ -3,7 +3,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use dacpilot_protocol::fiio_gaia_v3::cmd;
 use dacpilot_protocol::{
-    GainLevel, ScreenRotation, UacMode, VolumeSteps, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
+    DriverRegistry, GainLevel, ScreenRotation, UacMode, VolumeSteps, BTR17_DAC_FILTERS,
+    BTR17_EQ_PRESETS,
 };
 use dacpilot_transport::{ActiveTransport, BleBtr17Transport, UsbBtr17Transport};
 
@@ -55,6 +56,8 @@ enum Commands {
     Rotation { degrees: u16 },
     /// Set volume steps (60 | 120)
     VolumeSteps { steps: u8 },
+    /// List all supported DAC/AMP drivers registered in DacPilot
+    Devices,
     /// Read-only hex dump of documented BLE GET commands (diagnostics)
     InspectBle,
 }
@@ -81,6 +84,30 @@ async fn open_transport(arg: TransportArg) -> Result<ActiveTransport, Box<dyn st
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
+    if matches!(cli.command, Commands::Devices) {
+        let info = DriverRegistry::global().supported_info();
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        } else {
+            println!("Registered DacPilot drivers ({}):", info.len());
+            for d in info {
+                let ble = d
+                    .ble_protocol
+                    .map(|p| format!("{p:?}"))
+                    .unwrap_or_else(|| "—".into());
+                let usb = match (d.usb_protocol, d.usb_vid, d.usb_pid) {
+                    (Some(p), Some(v), Some(pid)) => format!("{p:?} ({v:04x}:{pid:04x})"),
+                    (Some(p), _, _) => format!("{p:?}"),
+                    _ => "—".into(),
+                };
+                let tag = if d.verified_on_hardware { " [verified]" } else { "" };
+                println!("  {:16} {:16} | BLE: {:15} | USB: {usb}{tag}", d.id, d.model, ble);
+            }
+        }
+        return Ok(());
+    }
+
     let transport = open_transport(cli.transport).await?;
 
     match cli.command {
@@ -244,6 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             transport.set_volume_steps(s).await?;
             println!("Volume steps set to {s:?}");
         }
+        Commands::Devices => unreachable!(),
         Commands::InspectBle => {
             let ActiveTransport::Ble(ble) = &transport else {
                 return Err("inspect-ble requires BLE transport (--transport ble)".into());

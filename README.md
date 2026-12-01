@@ -1,34 +1,53 @@
 # DacPilot
 
-Cross-platform desktop monitor and controller for FiiO DAC/AMP devices (starting with **FiiO BTR17**, FW v1.28) over **Bluetooth LE (GAIA v3)** and **USB HID (Report ID `0x07`)**.
+Cross-platform desktop monitor, controller, and PEQ editor for USB/Bluetooth DAC/AMP hardware (Tauri v2 + Rust + React/TypeScript), live-verified on **FiiO BTR17 (FW v1.28)** with a multi-DAC driver registry covering 20 models across 5 protocol families.
+
+## Features
+
+- **Automatic BT ↔ USB switching**: background `DeviceWatcher` detects USB HID attach/detach and BLE advertisements, switches transports automatically when flipping the BTR17 mode switch (`BT` ↔ `PC`), marks telemetry `stale` on disconnect, and reconnects with exponential backoff.
+- **Active Menu Bar / System Tray**: dynamic menu bar status (`BTR17 · LDAC · 78%`, `BTR17 USB · USER1 · 96 kHz`), quick actions for Volume, Gain, EQ Preset, and DAC Filter updated in-place without closing open menus, plus *Close to Tray* and *Launch at Login*.
+- **Live telemetry**: real-time BLE Battery Service (`0x180F` / `0x2A19`) push notifications, configurable polling, and OS USB Audio stream format readout (macOS CoreAudio, Windows WASAPI, Linux ALSA/PipeWire).
+- **Unified 10-band interactive PEQ editor (USB + BLE)**: draggable SVG frequency-response graph (20 Hz – 20 kHz, RBJ biquad math for `PK`/`LSC`/`HSC`, mouse-wheel `Q`, 110 ms write debounce), `Flat`/`Revert`/`Reset Preset`/`Save to DAC`, **AutoEQ / EqualizerAPO (`.txt`)** & **`fiiocontrol-oss` JSON** import/export, and a local **Headphone Profiles** library (*PEQ + Master Gain + Gain + DAC Filter*).
+- **Full BTR17 hardware controls**: ESS DAC filters, channel balance, volume limits/call/tip volumes, H2/H3 harmonic distortion compensation, BT codec mask, BT device rename, display/power settings, hardware button remapping, and a double-confirmed *Danger Zone* (Power Off, Clear Pairings, Factory Reset).
+- **Multi-DAC architecture**: `DeviceDriver` trait, `DeviceCapabilities`, and `DriverRegistry` dynamically adapt both UI and tray controls across FiiO `BT_GAIA_V3_4` (BTR17, BTR25, UTWS17, BR15 R2R, BT11, Air Link), `BT_GAIA_V3_1` (BTR15, BTR13, BTR7, K19, Q15, Retro Nano), FiiO USB HID dongles (KA17, KA15, QX13, JA11), legacy GAIA v1/v2 (K9/K9 Pro, BTA30 Pro, BTR5), and Qudelix-5K.
 
 ## Workspace Layout
 
-* `crates/dacpilot-protocol` — Pure Rust protocol codecs (`BT_GAIA_V3_4` + USB HID Report `0x07`) and device-agnostic `DeviceState`.
-* `crates/dacpilot-transport` — Cross-platform BLE (`btleplug`) and USB HID (`hidapi`) transports with auto-detection.
-* `crates/dacpilot-cli` — Standalone CLI (`dacpilot status`, `dacpilot gain`, `dacpilot filter`, `dacpilot volume`, etc.).
-* `app/` — Tauri v2 + React/TypeScript desktop app with System Tray / Menu Bar support.
-* `docs/btr17-protocol.md` — Verified BTR17 v1.28 BLE GAIA v3 & USB HID protocol specification.
-* `udev/99-fiio-btr17.rules` — Linux udev rule for non-root USB HID access.
+- `crates/dacpilot-protocol` — Pure, I/O-free Rust protocol codecs (`BT_GAIA_V3_4`, `BT_GAIA_V3_1`, GAIA Legacy, FiiO USB HID), RBJ biquad math, AutoEQ/JSON codecs, `DeviceState`, and `DriverRegistry`.
+- `crates/dacpilot-transport` — Cross-platform BLE (`btleplug`), USB HID (`hidapi`), `DeviceWatcher`, and OS Audio format readers (`os_audio`).
+- `crates/dacpilot-cli` — Standalone CLI (`dacpilot status`, `dacpilot devices`, `dacpilot inspect-ble`, and hardware setters).
+- `app/` — Tauri v2 + React/TypeScript desktop app with active menu bar/tray, interactive SVG PEQ editor, and headphone profile storage.
+- `docs/btr17-protocol.md` — Verified BTR17 v1.28 BLE GAIA v3 & USB HID protocol specification.
+- `udev/99-dacpilot.rules` — Canonical Linux udev rules for non-root USB HID access (FiiO `2972:*` and Qudelix-5K `0a12:4007`).
 
 ## Quick Start
 
-### CLI (read-only status check)
+### CLI
 ```sh
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-cargo run --bin dacpilot -- status
+cargo run --bin dacpilot -- devices      # list all registered DAC drivers
+cargo run --bin dacpilot -- status       # read-only telemetry snapshot (auto USB/BLE)
+cargo run --bin dacpilot -- --transport ble inspect-ble  # read-only BLE hex diagnostics
 ```
 
 ### Desktop App (Tauri v2)
 ```sh
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-cd app
-pnpm tauri dev
+pnpm --dir app tauri dev
+```
+
+### Tests & Verification
+```sh
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+cargo test --workspace
+cargo build --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+pnpm --dir app build
 ```
 
 ### Linux USB HID Permissions (udev)
-Create `/etc/udev/rules.d/99-fiio-btr17.rules`:
-```udev
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2972", ATTRS{idProduct}=="0088", MODE="0666"
+Install [udev/99-dacpilot.rules](udev/99-dacpilot.rules):
+```sh
+sudo cp udev/99-dacpilot.rules /etc/udev/rules.d/99-dacpilot.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
-Then reload: `sudo udevadm control --reload-rules && sudo udevadm trigger`.

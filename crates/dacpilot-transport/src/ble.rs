@@ -6,13 +6,15 @@ use btleplug::api::{
 };
 use btleplug::platform::{Manager, Peripheral};
 use dacpilot_protocol::device::*;
+use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry, ProtocolFamily};
+use dacpilot_protocol::fiio_gaia_legacy::{self, cmd_legacy};
 use dacpilot_protocol::fiio_gaia_v3::{
     self, cmd, decode_ble_peq_band, decode_ble_response, decode_device_name_frames, decode_field,
     encode_ble_peq_band, encode_ble_request, encode_channel_balance, encode_device_name,
     encode_distortion_comp, encode_master_gain_db, DecodedField, FiioGaiaFrame,
-    BATTERY_LEVEL_CHAR_UUID, BTR17_BROADCAST_CODE, FIIO_BLE_COMPANY_ID, GAIA_BLE_COMMAND_UUID,
-    GAIA_BLE_RESPONSE_UUID,
+    BATTERY_LEVEL_CHAR_UUID, GAIA_BLE_COMMAND_UUID, GAIA_BLE_RESPONSE_UUID,
 };
+use dacpilot_protocol::fiio_gaia_v3_1::{self, cmd_v3_1};
 use futures::StreamExt;
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::time::timeout;
@@ -21,6 +23,7 @@ use uuid::Uuid;
 use crate::TransportError;
 
 pub struct BleBtr17Transport {
+    driver: &'static dyn DeviceDriver,
     peripheral: Peripheral,
     cmd_char: Characteristic,
     rsp_char: Characteristic,
@@ -32,32 +35,40 @@ pub struct BleBtr17Transport {
     notif_task: tokio::task::JoinHandle<()>,
 }
 
+pub type BleTransport = BleBtr17Transport;
+
 impl Drop for BleBtr17Transport {
     fn drop(&mut self) {
         self.notif_task.abort();
     }
 }
 
-pub(crate) fn matches_btr17_props(props: &PeripheralProperties) -> bool {
-    let name_match = props
-        .local_name
-        .as_deref()
-        .map(|n| {
-            let up = n.to_ascii_uppercase();
-            up.contains("BTR17") || up.contains("FIIO")
-        })
-        .unwrap_or(false);
-    let mfg_match = props
-        .manufacturer_data
-        .get(&FIIO_BLE_COMPANY_ID)
-        .and_then(|v| v.first())
-        .copied()
-        == Some(BTR17_BROADCAST_CODE);
-    name_match || mfg_match
+pub(crate) fn match_ble_driver(props: &PeripheralProperties) -> Option<&'static dyn DeviceDriver> {
+    let services: Vec<String> = props.services.iter().map(|u| u.to_string()).collect();
+    let service_refs: Vec<&str> = services.iter().map(String::as_str).collect();
+    DriverRegistry::global().match_ble(
+        props.local_name.as_deref(),
+        &props.manufacturer_data,
+        &service_refs,
+    )
 }
 
 impl BleBtr17Transport {
-    /// Scan for a FiiO BTR17 BLE advertisement (`0x04A5` / `0xF1` or `BTR17`/`FIIO` local name).
+    pub fn driver(&self) -> &'static dyn DeviceDriver {
+        self.driver
+    }
+
+    pub fn capabilities(&self) -> DeviceCapabilities {
+        self.driver.capabilities(TransportKind::Ble)
+    }
+
+    fn protocol(&self) -> ProtocolFamily {
+        self.driver
+            .ble_protocol()
+            .unwrap_or(ProtocolFamily::FiioGaiaV3_4)
+    }
+
+    /// Scan for any registered BLE DAC advertisement in `DriverRegistry`.
     pub async fn probe_present(scan_timeout: Duration) -> Result<bool, TransportError> {
         let manager = Manager::new()
             .await
@@ -75,7 +86,9 @@ impl BleBtr17Transport {
         if let Ok(peripherals) = adapter.peripherals().await {
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
-                    if matches_btr17_props(&props) && p.is_connected().await.unwrap_or(false) {
+                    if match_ble_driver(&props).is_some()
+                        && p.is_connected().await.unwrap_or(false)
+                    {
                         return Ok(true);
                     }
                 }
@@ -94,7 +107,7 @@ impl BleBtr17Transport {
             if let Ok(peripherals) = adapter.peripherals().await {
                 for p in peripherals {
                     if let Ok(Some(props)) = p.properties().await {
-                        if matches_btr17_props(&props) {
+                        if match_ble_driver(&props).is_some() {
                             found = true;
                             break;
                         }
@@ -131,7 +144,7 @@ impl BleBtr17Transport {
             .map_err(|e| TransportError::Ble(e.to_string()))?;
 
         let deadline = tokio::time::Instant::now() + scan_timeout;
-        let mut found: Option<Peripheral> = None;
+        let mut found: Option<(Peripheral, &'static dyn DeviceDriver)> = None;
 
         while tokio::time::Instant::now() < deadline {
             let peripherals = adapter
@@ -141,8 +154,8 @@ impl BleBtr17Transport {
 
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
-                    if matches_btr17_props(&props) {
-                        found = Some(p);
+                    if let Some(driver) = match_ble_driver(&props) {
+                        found = Some((p, driver));
                         break;
                     }
                 }
@@ -154,7 +167,7 @@ impl BleBtr17Transport {
         }
 
         let _ = adapter.stop_scan().await;
-        let peripheral = found.ok_or(TransportError::NotFound("FiiO BTR17 (BLE)"))?;
+        let (peripheral, driver) = found.ok_or(TransportError::NotFound("Supported BLE DAC"))?;
 
         if !peripheral
             .is_connected()
@@ -233,6 +246,7 @@ impl BleBtr17Transport {
         });
 
         Ok(Self {
+            driver,
             peripheral,
             cmd_char,
             rsp_char,
@@ -358,6 +372,84 @@ impl BleBtr17Transport {
         }
     }
 
+    /// Send a `BT_GAIA_V3_1` (1-byte `cmdId`) request and wait for its matching response.
+    pub async fn request_v3_1(
+        &self,
+        cmd_id: u8,
+        payload: &[u8],
+    ) -> Result<fiio_gaia_v3_1::FiioGaiaV31Frame, TransportError> {
+        let _guard = self.io_lock.lock().await;
+        let mut rx = self.rx_tx.subscribe();
+        let pkt = fiio_gaia_v3_1::encode_request(cmd_id, payload);
+
+        self.peripheral
+            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))?;
+
+        let fut = async {
+            loop {
+                match rx.recv().await {
+                    Ok(raw) => {
+                        if let Ok(frame) = fiio_gaia_v3_1::decode_response(&raw) {
+                            if frame.cmd_id == cmd_id {
+                                return Ok(frame);
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(TransportError::Ble("BLE notification stream closed".into()));
+                    }
+                }
+            }
+        };
+
+        timeout(Duration::from_millis(1200), fut)
+            .await
+            .map_err(|_| TransportError::Timeout(cmd_id as u32))?
+    }
+
+    /// Send a legacy GAIA v1/v2 (`Vendor 0x000A`, `0x04xx`) request and wait for ACK.
+    pub async fn request_legacy(
+        &self,
+        cmd_id: u16,
+        payload: &[u8],
+    ) -> Result<fiio_gaia_legacy::FiioGaiaLegacyFrame, TransportError> {
+        let _guard = self.io_lock.lock().await;
+        let mut rx = self.rx_tx.subscribe();
+        let pkt = fiio_gaia_legacy::encode_request(cmd_id, payload);
+
+        self.peripheral
+            .write(&self.cmd_char, &pkt, WriteType::WithResponse)
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))?;
+
+        let fut = async {
+            loop {
+                match rx.recv().await {
+                    Ok(raw) => match fiio_gaia_legacy::decode_response(&raw) {
+                        Ok(frame) if frame.cmd_id == cmd_id => return Ok(frame),
+                        Err(fiio_gaia_legacy::GaiaLegacyError::StatusError(code)) => {
+                            return Err(TransportError::Ble(format!(
+                                "Legacy GAIA command 0x{cmd_id:04x} status 0x{code:02x}"
+                            )));
+                        }
+                        _ => {}
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(TransportError::Ble("BLE notification stream closed".into()));
+                    }
+                }
+            }
+        };
+
+        timeout(Duration::from_millis(1200), fut)
+            .await
+            .map_err(|_| TransportError::Timeout(cmd_id as u32))?
+    }
+
     pub async fn read_standard_battery(&self) -> Option<u8> {
         let ch = self.bat_char.as_ref()?;
         self.peripheral
@@ -367,77 +459,176 @@ impl BleBtr17Transport {
             .and_then(|v| v.first().copied())
     }
 
-    /// Query all verified read-only fields from BTR17 over BLE GAIA v3.
+    /// Query full read-only state from the connected BLE DAC according to its `DeviceDriver`
+    /// protocol family (`FiioGaiaV3_4`, `FiioGaiaV3_1`, or `FiioGaiaLegacy`).
     pub async fn read_full_state(&self) -> Result<DeviceState, TransportError> {
+        let caps = self.capabilities();
         let mut st = DeviceState {
             connected: true,
+            stale: false,
+            driver_id: Some(self.driver.id().into()),
+            capabilities: Some(caps.clone()),
             transport: Some(TransportKind::Ble),
-            model: "FiiO BTR17".into(),
+            model: self.driver.model_name().into(),
             ..Default::default()
         };
 
-        let queries = [
-            cmd::GET_VERSION,
-            cmd::GET_BATTERY,
-            cmd::GET_ACTIVE_CODEC,
-            cmd::GET_VOLUME,
-            cmd::GET_CALL_VOLUME,
-            cmd::GET_TIP_VOLUME,
-            cmd::GET_VOLUME_STEPS,
-            cmd::GET_VOLUME_LIMIT,
-            cmd::GET_CHANNEL_BALANCE,
-            cmd::GET_GAIN,
-            cmd::GET_DAC_FILTER,
-            cmd::GET_DISTORTION_COMP,
-            cmd::GET_EQ_SWITCH,
-            cmd::GET_EQ_PRESET,
-            cmd::GET_EQ_MASTER_GAIN,
-            cmd::GET_BRIGHTNESS,
-            cmd::GET_SCREEN_TIMEOUT,
-            cmd::GET_WAKE_SCREEN,
-            cmd::GET_SCREEN_ROTATION,
-            cmd::GET_CHARGE_PROTECTION,
-            cmd::GET_CAR_MODE,
-            cmd::GET_UAC_MODE,
-            cmd::GET_BT_MULTIPOINT,
-            cmd::GET_IDLE_POWER_OFF,
-            cmd::GET_LOCKSCREEN_BUTTONS,
-            cmd::GET_PREV_SINGLE,
-            cmd::GET_PREV_DOUBLE,
-            cmd::GET_NEXT_SINGLE,
-            cmd::GET_NEXT_DOUBLE,
-            cmd::GET_WHEEL_DOUBLE,
-            cmd::GET_BT_CODECS_MASK,
-            cmd::GET_BT_CODECS_SUPPORTED,
-        ];
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_4 => {
+                let mut queries: Vec<u32> = vec![cmd::GET_VERSION];
+                if caps.has_battery {
+                    queries.push(cmd::GET_BATTERY);
+                }
+                if caps.has_bluetooth_codec {
+                    queries.push(cmd::GET_ACTIVE_CODEC);
+                }
+                if caps.has_volume {
+                    queries.push(cmd::GET_VOLUME);
+                    if caps.volume_scales.len() > 1 {
+                        queries.push(cmd::GET_VOLUME_STEPS);
+                    }
+                }
+                if caps.has_call_tip_volume {
+                    queries.push(cmd::GET_CALL_VOLUME);
+                    queries.push(cmd::GET_TIP_VOLUME);
+                }
+                if caps.has_volume_limit {
+                    queries.push(cmd::GET_VOLUME_LIMIT);
+                }
+                if caps.has_channel_balance {
+                    queries.push(cmd::GET_CHANNEL_BALANCE);
+                }
+                if caps.has_gain {
+                    queries.push(cmd::GET_GAIN);
+                }
+                if caps.has_dac_filter {
+                    queries.push(cmd::GET_DAC_FILTER);
+                }
+                if caps.has_distortion_comp {
+                    queries.push(cmd::GET_DISTORTION_COMP);
+                }
+                if caps.has_eq_switch {
+                    queries.push(cmd::GET_EQ_SWITCH);
+                    queries.push(cmd::GET_EQ_PRESET);
+                }
+                if caps.has_peq {
+                    queries.push(cmd::GET_EQ_MASTER_GAIN);
+                }
+                if caps.has_display {
+                    queries.push(cmd::GET_BRIGHTNESS);
+                    queries.push(cmd::GET_SCREEN_TIMEOUT);
+                    queries.push(cmd::GET_WAKE_SCREEN);
+                }
+                if caps.has_screen_rotation {
+                    queries.push(cmd::GET_SCREEN_ROTATION);
+                }
+                if caps.has_charge_protection {
+                    queries.push(cmd::GET_CHARGE_PROTECTION);
+                }
+                if caps.has_car_mode {
+                    queries.push(cmd::GET_CAR_MODE);
+                }
+                if caps.has_uac_mode {
+                    queries.push(cmd::GET_UAC_MODE);
+                }
+                if caps.has_bt_multipoint {
+                    queries.push(cmd::GET_BT_MULTIPOINT);
+                }
+                if caps.has_idle_power_off {
+                    queries.push(cmd::GET_IDLE_POWER_OFF);
+                }
+                if caps.has_button_mapping {
+                    queries.extend_from_slice(&[
+                        cmd::GET_LOCKSCREEN_BUTTONS,
+                        cmd::GET_PREV_SINGLE,
+                        cmd::GET_PREV_DOUBLE,
+                        cmd::GET_NEXT_SINGLE,
+                        cmd::GET_NEXT_DOUBLE,
+                        cmd::GET_WHEEL_DOUBLE,
+                    ]);
+                }
+                if caps.has_bt_codec_mask {
+                    queries.push(cmd::GET_BT_CODECS_MASK);
+                    queries.push(cmd::GET_BT_CODECS_SUPPORTED);
+                }
 
-        for q in queries {
-            if let Ok(frame) = self.request(q, &[]).await {
-                if let Ok(field) = decode_field(&frame) {
-                    apply_decoded_field(&mut st, field);
+                for q in queries {
+                    if let Ok(frame) = self.request(q, &[]).await {
+                        if let Ok(field) = decode_field(&frame) {
+                            apply_decoded_field(&mut st, field);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+
+                if caps.has_device_rename {
+                    if let Ok(name_frames) = self
+                        .request_multi(
+                            cmd::GET_DEVICE_NAME,
+                            &[],
+                            Duration::from_millis(600),
+                            Duration::from_millis(120),
+                            6,
+                        )
+                        .await
+                    {
+                        st.device_name = decode_device_name_frames(&name_frames);
+                    }
+                }
+
+                if caps.has_peq {
+                    if let Ok(bands) = self.read_peq_bands().await {
+                        st.peq_bands = bands;
+                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let queries = [
+                    cmd_v3_1::GET_VERSION,
+                    cmd_v3_1::GET_BATTERY,
+                    cmd_v3_1::GET_ACTIVE_CODEC,
+                    cmd_v3_1::GET_VOLUME,
+                    cmd_v3_1::GET_VOLUME_STEPS,
+                    cmd_v3_1::GET_GAIN,
+                    cmd_v3_1::GET_DAC_FILTER,
+                    cmd_v3_1::GET_EQ_SWITCH,
+                    cmd_v3_1::GET_EQ_PRESET,
+                    cmd_v3_1::GET_BRIGHTNESS,
+                    cmd_v3_1::GET_SCREEN_TIMEOUT,
+                    cmd_v3_1::GET_SCREEN_ROTATION,
+                    cmd_v3_1::GET_CHARGE_PROTECTION,
+                    cmd_v3_1::GET_CAR_MODE,
+                    cmd_v3_1::GET_UAC_MODE,
+                    cmd_v3_1::GET_BT_MULTIPOINT,
+                ];
+                for q in queries {
+                    if let Ok(frame) = self.request_v3_1(q, &[]).await {
+                        fiio_gaia_v3_1::apply_v3_1_frame(&mut st, &frame);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                let queries = [
+                    cmd_legacy::GET_VERSION,
+                    cmd_legacy::GET_BATTERY,
+                    cmd_legacy::GET_ACTIVE_CODEC,
+                    cmd_legacy::GET_VOLUME,
+                    cmd_legacy::GET_GAIN,
+                    cmd_legacy::GET_DAC_FILTER,
+                    cmd_legacy::GET_EQ_PRESET,
+                ];
+                for q in queries {
+                    if let Ok(frame) = self.request_legacy(q, &[]).await {
+                        fiio_gaia_legacy::apply_legacy_frame(&mut st, &frame);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            _ => {}
         }
 
-        if let Ok(name_frames) = self
-            .request_multi(
-                cmd::GET_DEVICE_NAME,
-                &[],
-                Duration::from_millis(600),
-                Duration::from_millis(120),
-                6,
-            )
-            .await
-        {
-            st.device_name = decode_device_name_frames(&name_frames);
-        }
-
-        if let Ok(bands) = self.read_peq_bands().await {
-            st.peq_bands = bands;
-        }
-
-        if st.battery_percent.is_none() {
+        if caps.has_battery && st.battery_percent.is_none() {
             st.battery_percent = self.read_standard_battery().await;
         }
         Ok(st)
@@ -510,28 +701,84 @@ impl BleBtr17Transport {
         ];
 
         let mut ok_count = 0usize;
-        let query_iter = CORE_QUERIES
-            .iter()
-            .chain(if include_settings {
-                SETTINGS_QUERIES.iter()
-            } else {
-                [].iter()
-            });
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_4 => {
+                let query_iter = CORE_QUERIES.iter().chain(if include_settings {
+                    SETTINGS_QUERIES.iter()
+                } else {
+                    [].iter()
+                });
 
-        for &q in query_iter {
-            match self.request(q, &[]).await {
-                Ok(frame) => {
-                    ok_count += 1;
-                    if let Ok(field) = decode_field(&frame) {
-                        apply_decoded_field(st, field);
+                for &q in query_iter {
+                    match self.request(q, &[]).await {
+                        Ok(frame) => {
+                            ok_count += 1;
+                            if let Ok(field) = decode_field(&frame) {
+                                apply_decoded_field(st, field);
+                            }
+                        }
+                        Err(TransportError::Ble(msg)) => {
+                            return Err(TransportError::Ble(msg));
+                        }
+                        Err(_) => {}
                     }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
-                Err(TransportError::Ble(msg)) => {
-                    return Err(TransportError::Ble(msg));
-                }
-                Err(_) => {}
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let queries: &[u8] = if include_settings {
+                    &[
+                        cmd_v3_1::GET_ACTIVE_CODEC,
+                        cmd_v3_1::GET_VOLUME,
+                        cmd_v3_1::GET_GAIN,
+                        cmd_v3_1::GET_DAC_FILTER,
+                        cmd_v3_1::GET_EQ_SWITCH,
+                        cmd_v3_1::GET_EQ_PRESET,
+                        cmd_v3_1::GET_BRIGHTNESS,
+                        cmd_v3_1::GET_SCREEN_TIMEOUT,
+                    ]
+                } else {
+                    &[
+                        cmd_v3_1::GET_ACTIVE_CODEC,
+                        cmd_v3_1::GET_VOLUME,
+                        cmd_v3_1::GET_GAIN,
+                        cmd_v3_1::GET_DAC_FILTER,
+                        cmd_v3_1::GET_EQ_SWITCH,
+                        cmd_v3_1::GET_EQ_PRESET,
+                    ]
+                };
+                for &q in queries {
+                    match self.request_v3_1(q, &[]).await {
+                        Ok(frame) => {
+                            ok_count += 1;
+                            fiio_gaia_v3_1::apply_v3_1_frame(st, &frame);
+                        }
+                        Err(TransportError::Ble(msg)) => return Err(TransportError::Ble(msg)),
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                for q in [
+                    cmd_legacy::GET_ACTIVE_CODEC,
+                    cmd_legacy::GET_VOLUME,
+                    cmd_legacy::GET_GAIN,
+                    cmd_legacy::GET_DAC_FILTER,
+                    cmd_legacy::GET_EQ_PRESET,
+                ] {
+                    match self.request_legacy(q, &[]).await {
+                        Ok(frame) => {
+                            ok_count += 1;
+                            fiio_gaia_legacy::apply_legacy_frame(st, &frame);
+                        }
+                        Err(TransportError::Ble(msg)) => return Err(TransportError::Ble(msg)),
+                        Err(_) => {}
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            _ => {}
         }
 
         if ok_count == 0 {
@@ -554,54 +801,179 @@ impl BleBtr17Transport {
     }
 
     pub async fn set_volume(&self, vol: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_VOLUME, vol.min(120)).await
+        let v = vol.min(120);
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self.request_v3_1(cmd_v3_1::SET_VOLUME, &[v]).await?;
+                Ok(())
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                let _ = self.request_legacy(cmd_legacy::SET_VOLUME, &[v]).await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_VOLUME, v).await,
+        }
     }
 
     pub async fn set_gain(&self, gain: GainLevel) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_GAIN, gain as u8).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_GAIN, &[gain as u8])
+                    .await?;
+                Ok(())
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                let _ = self
+                    .request_legacy(cmd_legacy::SET_GAIN, &[gain as u8])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_GAIN, gain as u8).await,
+        }
     }
 
     pub async fn set_dac_filter(&self, filter_id: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_DAC_FILTER, filter_id.min(7)).await
+        let id = filter_id.min(7);
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self.request_v3_1(cmd_v3_1::SET_DAC_FILTER, &[id]).await?;
+                Ok(())
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                let _ = self
+                    .request_legacy(cmd_legacy::SET_DAC_FILTER, &[id])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_DAC_FILTER, id).await,
+        }
     }
 
     pub async fn set_eq_enabled(&self, enabled: bool) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_EQ_SWITCH, u8::from(enabled)).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_EQ_SWITCH, &[u8::from(enabled)])
+                    .await?;
+                Ok(())
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                let target = if enabled { 0 } else { 240 };
+                let _ = self
+                    .request_legacy(cmd_legacy::SET_EQ_PRESET, &[target])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_EQ_SWITCH, u8::from(enabled)).await,
+        }
     }
 
     pub async fn set_eq_preset(&self, preset_id: u8) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_EQ_PRESET, preset_id).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_EQ_PRESET, &[preset_id])
+                    .await?;
+                Ok(())
+            }
+            ProtocolFamily::FiioGaiaLegacy => {
+                let _ = self
+                    .request_legacy(cmd_legacy::SET_EQ_PRESET, &[preset_id])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_EQ_PRESET, preset_id).await,
+        }
     }
 
     pub async fn set_brightness(&self, level: u8) -> Result<(), TransportError> {
         let idx = fiio_gaia_v3::encode_brightness(level);
-        self.set_u8(cmd::SET_BRIGHTNESS, idx).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_BRIGHTNESS, &[idx])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_BRIGHTNESS, idx).await,
+        }
     }
 
     pub async fn set_screen_timeout(&self, seconds: u8) -> Result<(), TransportError> {
         let step = fiio_gaia_v3::encode_screen_timeout_sec(seconds);
-        self.set_u8(cmd::SET_SCREEN_TIMEOUT, step).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_SCREEN_TIMEOUT, &[step])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_SCREEN_TIMEOUT, step).await,
+        }
     }
 
     pub async fn set_screen_rotation(&self, rot: ScreenRotation) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_SCREEN_ROTATION, rot as u8).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_SCREEN_ROTATION, &[rot as u8])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_SCREEN_ROTATION, rot as u8).await,
+        }
     }
 
     pub async fn set_charge_protection(&self, enabled: bool) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_CHARGE_PROTECTION, u8::from(enabled))
-            .await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_CHARGE_PROTECTION, &[u8::from(enabled)])
+                    .await?;
+                Ok(())
+            }
+            _ => {
+                self.set_u8(cmd::SET_CHARGE_PROTECTION, u8::from(enabled))
+                    .await
+            }
+        }
     }
 
     pub async fn set_car_mode(&self, enabled: bool) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_CAR_MODE, u8::from(enabled)).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_CAR_MODE, &[u8::from(enabled)])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_CAR_MODE, u8::from(enabled)).await,
+        }
     }
 
     pub async fn set_uac_mode(&self, mode: UacMode) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_UAC_MODE, mode as u8).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_UAC_MODE, &[mode as u8])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_UAC_MODE, mode as u8).await,
+        }
     }
 
     pub async fn set_bt_multipoint(&self, enabled: bool) -> Result<(), TransportError> {
-        self.set_u8(cmd::SET_BT_MULTIPOINT, u8::from(enabled)).await
+        match self.protocol() {
+            ProtocolFamily::FiioGaiaV3_1 => {
+                let _ = self
+                    .request_v3_1(cmd_v3_1::SET_BT_MULTIPOINT, &[u8::from(enabled)])
+                    .await?;
+                Ok(())
+            }
+            _ => self.set_u8(cmd::SET_BT_MULTIPOINT, u8::from(enabled)).await,
+        }
     }
 
     pub async fn set_idle_power_off(&self, minutes: u8) -> Result<(), TransportError> {

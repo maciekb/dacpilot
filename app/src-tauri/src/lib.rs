@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use dacpilot_protocol::{
     export_autoeq_txt, export_peq_json, parse_autoeq_txt, parse_peq_json, BtCodecBitInfo,
-    DeviceState, HeadphoneProfile, PeqBand, PeqProfileData, BTR17_BT_CODEC_BITS, BTR17_DAC_FILTERS,
-    BTR17_EQ_PRESETS,
+    DeviceState, DriverRegistry, HeadphoneProfile, PeqBand, PeqProfileData, SupportedDeviceInfo,
+    BTR17_BT_CODEC_BITS, BTR17_DAC_FILTERS, BTR17_EQ_PRESETS,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -21,6 +21,7 @@ struct StaticCatalog {
     dac_filters: &'static [dacpilot_protocol::DacFilterInfo],
     eq_presets: &'static [dacpilot_protocol::EqPresetInfo],
     bt_codec_bits: &'static [BtCodecBitInfo],
+    supported_devices: Vec<SupportedDeviceInfo>,
 }
 
 #[tauri::command]
@@ -29,6 +30,7 @@ fn get_catalog() -> StaticCatalog {
         dac_filters: BTR17_DAC_FILTERS,
         eq_presets: BTR17_EQ_PRESETS,
         bt_codec_bits: BTR17_BT_CODEC_BITS,
+        supported_devices: DriverRegistry::global().supported_info(),
     }
 }
 
