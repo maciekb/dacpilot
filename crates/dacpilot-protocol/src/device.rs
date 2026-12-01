@@ -223,16 +223,50 @@ pub const BTR17_EQ_PRESETS: &[EqPresetInfo] = &[
     EqPresetInfo { id: 240, label: "Bypass", custom: false },
 ];
 
+/// OS-reported USB audio stream parameters for a connected USB DAC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbAudioFormat {
+    pub device_name: String,
+    pub sample_rate_hz: u32,
+    pub bit_depth: Option<u16>,
+    pub channels: Option<u16>,
+}
+
+impl UsbAudioFormat {
+    /// Human-readable sample rate (e.g. `44.1 kHz`, `96 kHz`, `384 kHz`).
+    pub fn sample_rate_label(&self) -> String {
+        if self.sample_rate_hz.is_multiple_of(1000) {
+            format!("{} kHz", self.sample_rate_hz / 1000)
+        } else {
+            let khz = (self.sample_rate_hz as f64) / 1000.0;
+            format!("{khz:.1} kHz")
+        }
+    }
+
+    /// Compact summary for UI & tray (e.g. `96 kHz / 24-bit`).
+    pub fn compact_label(&self) -> String {
+        match self.bit_depth {
+            Some(bits) if bits > 0 => format!("{} / {bits}-bit", self.sample_rate_label()),
+            _ => self.sample_rate_label(),
+        }
+    }
+}
+
 /// Device-agnostic snapshot of a connected DAC/AMP.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
     pub connected: bool,
+    /// True when the transport disconnected and the displayed fields are the last known values.
+    #[serde(default)]
+    pub stale: bool,
     pub transport: Option<TransportKind>,
     pub model: String,
     pub device_name: Option<String>,
     pub firmware_version: Option<String>,
     pub battery_percent: Option<u8>,
     pub active_codec: Option<BluetoothCodec>,
+    #[serde(default)]
+    pub usb_audio_format: Option<UsbAudioFormat>,
     pub volume: Option<u8>,
     pub volume_steps: Option<VolumeSteps>,
     pub volume_limit: Option<u8>,
@@ -251,4 +285,205 @@ pub struct DeviceState {
     pub bt_multipoint: Option<bool>,
     pub idle_power_off_min: Option<u8>,
     pub bt_codecs_mask: Option<u8>,
+}
+
+impl DeviceState {
+    /// Resolve the active EQ preset label taking transport semantics into account.
+    /// On USB HID, preset `0` means UAC PEQ OFF; on BLE, preset `0` is Jazz.
+    pub fn eq_preset_label(&self) -> Option<&'static str> {
+        let id = self.eq_preset?;
+        if self.transport == Some(TransportKind::UsbHid) && id == 0 {
+            return Some("OFF");
+        }
+        BTR17_EQ_PRESETS
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.label)
+    }
+
+    pub fn dac_filter_name(&self) -> Option<&'static str> {
+        let id = self.dac_filter?;
+        BTR17_DAC_FILTERS
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.name)
+    }
+
+    /// Short device identifier for menu bar title (e.g. `BTR17`).
+    pub fn short_model(&self) -> &str {
+        if self.model.is_empty() {
+            "DacPilot"
+        } else {
+            self.model.strip_prefix("FiiO ").unwrap_or(&self.model)
+        }
+    }
+
+    /// Compact menu bar label, e.g. `BTR17 · LDAC · 78%` or `BTR17 USB · USER1`.
+    pub fn tray_title(&self) -> String {
+        if !self.connected {
+            return if self.stale && !self.model.is_empty() {
+                format!("{} · Offline", self.short_model())
+            } else {
+                String::new()
+            };
+        }
+
+        let short = self.short_model();
+        match self.transport {
+            Some(TransportKind::UsbHid) => {
+                let mut parts = vec![format!("{short} USB")];
+                if let Some(preset) = self.eq_preset_label() {
+                    if preset != "OFF" {
+                        parts.push(preset.to_string());
+                    }
+                }
+                if let Some(fmt) = &self.usb_audio_format {
+                    parts.push(fmt.sample_rate_label());
+                } else if parts.len() == 1 {
+                    if let Some(preset) = self.eq_preset_label() {
+                        parts.push(format!("EQ {preset}"));
+                    }
+                }
+                parts.join(" · ")
+            }
+            Some(TransportKind::Ble) | Some(TransportKind::Spp) => {
+                let mut parts = vec![short.to_string()];
+                if let Some(codec) = self.active_codec {
+                    if codec != BluetoothCodec::None {
+                        parts.push(codec.label().to_string());
+                    }
+                }
+                if let Some(bat) = self.battery_percent {
+                    parts.push(format!("{bat}%"));
+                }
+                parts.join(" · ")
+            }
+            None => short.to_string(),
+        }
+    }
+
+    /// Richer hover tooltip for the system tray icon.
+    pub fn tray_tooltip(&self) -> String {
+        if !self.connected {
+            return if self.stale && !self.model.is_empty() {
+                format!("DacPilot — {} disconnected (reconnecting…)", self.model)
+            } else {
+                "DacPilot — No DAC connected".into()
+            };
+        }
+
+        let mut parts = vec![self.model.clone()];
+        match self.transport {
+            Some(TransportKind::UsbHid) => {
+                parts.push("USB HID".into());
+                if let Some(fmt) = &self.usb_audio_format {
+                    parts.push(fmt.compact_label());
+                }
+                if let Some(preset) = self.eq_preset_label() {
+                    parts.push(format!("PEQ: {preset}"));
+                }
+            }
+            Some(TransportKind::Ble) | Some(TransportKind::Spp) => {
+                parts.push("BLE".into());
+                if let Some(codec) = self.active_codec {
+                    if codec != BluetoothCodec::None {
+                        parts.push(codec.label().into());
+                    }
+                }
+                if let Some(bat) = self.battery_percent {
+                    parts.push(format!("Battery {bat}%"));
+                }
+                if let Some(vol) = self.volume {
+                    let max_v = self.volume_steps.map(|s| s.max_volume()).unwrap_or(60);
+                    parts.push(format!("Vol {vol}/{max_v}"));
+                }
+            }
+            None => {}
+        }
+        parts.join(" · ")
+    }
+
+    /// Mark this snapshot as disconnected while preserving the last telemetry as stale.
+    pub fn mark_stale(&mut self) {
+        self.connected = false;
+        self.stale = !self.model.is_empty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_audio_format_labels() {
+        let f44 = UsbAudioFormat {
+            device_name: "FIIO BTR17".into(),
+            sample_rate_hz: 44_100,
+            bit_depth: Some(24),
+            channels: Some(2),
+        };
+        assert_eq!(f44.sample_rate_label(), "44.1 kHz");
+        assert_eq!(f44.compact_label(), "44.1 kHz / 24-bit");
+
+        let f96 = UsbAudioFormat {
+            device_name: "FIIO BTR17".into(),
+            sample_rate_hz: 96_000,
+            bit_depth: Some(32),
+            channels: Some(2),
+        };
+        assert_eq!(f96.sample_rate_label(), "96 kHz");
+        assert_eq!(f96.compact_label(), "96 kHz / 32-bit");
+    }
+
+    #[test]
+    fn tray_title_formats_ble_usb_and_stale() {
+        let mut st = DeviceState {
+            connected: true,
+            transport: Some(TransportKind::Ble),
+            model: "FiiO BTR17".into(),
+            active_codec: Some(BluetoothCodec::Ldac),
+            battery_percent: Some(78),
+            volume: Some(42),
+            volume_steps: Some(VolumeSteps::Steps60),
+            ..Default::default()
+        };
+        assert_eq!(st.tray_title(), "BTR17 · LDAC · 78%");
+        assert_eq!(
+            st.tray_tooltip(),
+            "FiiO BTR17 · BLE · LDAC · Battery 78% · Vol 42/60"
+        );
+
+        st.mark_stale();
+        assert!(!st.connected);
+        assert!(st.stale);
+        assert_eq!(st.tray_title(), "BTR17 · Offline");
+
+        let usb = DeviceState {
+            connected: true,
+            transport: Some(TransportKind::UsbHid),
+            model: "FiiO BTR17".into(),
+            eq_preset: Some(160),
+            eq_enabled: Some(true),
+            usb_audio_format: Some(UsbAudioFormat {
+                device_name: "FIIO BTR17".into(),
+                sample_rate_hz: 96_000,
+                bit_depth: Some(24),
+                channels: Some(2),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(usb.eq_preset_label(), Some("USER1"));
+        assert_eq!(usb.tray_title(), "BTR17 USB · USER1 · 96 kHz");
+
+        let usb_off = DeviceState {
+            connected: true,
+            transport: Some(TransportKind::UsbHid),
+            model: "FiiO BTR17".into(),
+            eq_preset: Some(0),
+            eq_enabled: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(usb_off.eq_preset_label(), Some("OFF"));
+        assert_eq!(usb_off.tray_title(), "BTR17 USB · EQ OFF");
+    }
 }

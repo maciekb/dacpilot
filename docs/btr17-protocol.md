@@ -95,7 +95,8 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 | GetVolume (`0x020101`) | `00 1d cc 02 01 01` | `00 1d cd 02 01 01 4d` | `0x4d` → **77** |
 | GetGain (`0x031001`) | `00 1d cc 03 10 01` | `00 1d cd 03 10 01 00` | `0x00` → **Low Gain** |
 | GetFilter (`0x040101`) | `00 1d cc 04 01 01` | `00 1d cd 04 01 01 00` | `0x00` → **Filter 0** |
-| GetBrightness (`0x050501`) | `00 1d cc 05 05 01` *(SPP)* | `00 1d cd 05 05 01 02` | `0x02` → **2 / 5** |
+| GetBrightness (`0x050501`) | `00 1d cc 05 05 01` | `00 1d cd 05 05 01 00` / `04` | Indeks `0..4` → **poziom 1..5 / 5** |
+| GetScreenTimeout (`0x050601`) | `00 1d cc 05 06 01` | `00 1d cd 05 06 01 00` / `05` | Indeks `0..5` → **(raw + 1) × 5 s = 5..30 s** |
 
 ---
 
@@ -146,8 +147,8 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 ### 3.4. Ekran, zasilanie, przyciski i BT/USB
 | Funkcja | GET | SET | Format / Wartości |
 |---|---|---|---|
-| Jasność ekranu (`brightness`) | `0x050501` | `0x150501` | `1..5`, krok `1` |
-| Czas wygaszania (`auto_screen_off_time`) | `0x050601` | `0x150601` | `5..30` s, krok `5` s |
+| Jasność ekranu (`brightness`) | `0x050501` | `0x150501` | Indeks `0..4` (poziomy `1..5`, krok `1`; zweryfikowane na żywo: `0x00`=1/5, `0x04`=5/5) |
+| Czas wygaszania (`auto_screen_off_time`) | `0x050601` | `0x150601` | Indeks `0..5` w krokach po `5` s (`0`=5 s, `1`=10 s, …, `5`=30 s; zweryfikowane na żywo) |
 | Wybudzanie ekranu (`wake_screen_sel`) | `0x050701` | `0x150701` | `0`: dowolny przycisk, `1`: tylko Power |
 | Obrót ekranu (`screen_rotation`) | `0x050901` | `0x150901` | `0`: 0° (Default), `1`: 90°, `2`: 180°, `3`: 270° |
 | Auto-wyłączanie (`power_save_mode`) | `0x060101` | `0x160101` | `0` (OFF) .. `30` min, krok `1` |
