@@ -32,6 +32,45 @@ impl DeviceIdentity {
     }
 }
 
+/// Rules shared by desktop discovery and an individual CLI invocation.
+#[derive(Clone, Debug)]
+pub struct CompanionTarget {
+    pub driver: String,
+    pub identity: Option<DeviceIdentity>,
+}
+
+impl CompanionTarget {
+    pub fn new(driver: &str, identity: Option<&DeviceIdentity>) -> Option<Self> {
+        (driver == "fiio-btr17" || identity.is_some()).then(|| Self {
+            driver: driver.to_owned(),
+            identity: identity.cloned(),
+        })
+    }
+
+    /// Some(true) is a serial match, Some(false) is a read-only model match.
+    pub fn match_unit(&self, driver: &str, identity: Option<&DeviceIdentity>) -> Option<bool> {
+        if self.driver != driver || identity.is_some_and(|id| id.driver != driver) {
+            return None;
+        }
+        match (&self.identity, identity) {
+            (Some(usb), Some(ble)) => usb.matches(Some(ble)).then_some(true),
+            _ if driver == "fiio-btr17" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn select<'a>(
+        candidates: &'a [dacpilot_protocol::BleCandidate],
+        pinned: Option<&str>,
+    ) -> Option<&'a dacpilot_protocol::BleCandidate> {
+        match (pinned, candidates) {
+            (Some(id), _) => candidates.iter().find(|c| c.id == id),
+            (None, [only]) => Some(only),
+            _ => None,
+        }
+    }
+}
+
 /// Poll only the selected transport. USB owns UAC PEQ, BLE owns the settings.
 pub async fn execute_hybrid<T>(
     command: &DeviceCommand,
@@ -48,6 +87,29 @@ pub async fn execute_hybrid<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_requires_btr17_and_never_overrides_another_serial_or_source() {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "unit-1");
+        let other = DeviceIdentity::from_serial("fiio-btr17", "unit-2");
+        let usb = CompanionTarget::new("fiio-btr17", serial.as_ref()).unwrap();
+        assert_eq!(usb.match_unit("fiio-btr17", serial.as_ref()), Some(true));
+        assert_eq!(usb.match_unit("fiio-btr17", None), Some(false));
+        assert_eq!(usb.match_unit("fiio-btr17", other.as_ref()), None);
+        assert_eq!(usb.match_unit("fiio-btr15", None), None);
+        let blank = CompanionTarget::new("fiio-btr17", None).unwrap();
+        assert_eq!(blank.match_unit("fiio-btr17", serial.as_ref()), Some(false));
+        assert_eq!(blank.match_unit("fiio-btr17", None), Some(false));
+        assert!(CompanionTarget::new("fiio-btr15", None).is_none());
+        let peers = ["a", "b"].map(|id| dacpilot_protocol::BleCandidate {
+            id: id.into(),
+            name: "FiiO BTR17".into(),
+        });
+        assert!(CompanionTarget::select(&peers, None).is_none());
+        assert_eq!(CompanionTarget::select(&peers, Some("b")), Some(&peers[1]));
+        assert_eq!(CompanionTarget::select(&peers[..1], None), Some(&peers[0]));
+        assert!(CompanionTarget::select(&peers[..1], Some("b")).is_none());
+    }
 
     #[test]
     fn match_requires_serial_and_driver() {

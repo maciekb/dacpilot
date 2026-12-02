@@ -8,7 +8,7 @@ Dokumentacja techniczna transportów i protokołów komunikacyjnych FiiO BTR17 o
 
 > **Uwaga architektoniczna (zweryfikowane na żywo w trybie `PC`):** Fizyczny przełącznik `PC` / `BT` / `PHONE` przełącza tor audio między USB (XMOS UAC 2.0) a Bluetooth Audio (A2DP — w trybie `PC` aktywny kodek to `N/A`), **natomiast kanał sterujący BLE GATT (`BT_GAIA_V3_4`) pozostaje aktywny równolegle z USB!** Dzięki temu w trybie `PC` DacPilot może pracować hybrydowo (**`USB + BLE`**): USB HID obsługuje strumień audio UAC i niezależny **UAC PEQ**, a BLE GATT odczytuje i zapisuje pozostałe parametry urządzenia (głośność, gain, 8 filtrów DAC, bateria, ekran, zasilanie, przyciski).
 >
-> Aplikacja dołącza BLE do USB po potwierdzeniu zgodności modelu i numeru seryjnego egzemplarza na obu transportach. W sprawdzonym BTR17 deskryptor HID na macOS zwrócił pusty numer seryjny. W takim przypadku aplikacja pozostaje przy USB, również po wybraniu `--transport hybrid` w CLI.
+> Na sprawdzonym BTR17 deskryptor HID na macOS zwrócił pusty numer seryjny. W trybie hybrydowym DacPilot odczytał przez BLE baterię, głośność i gain tego modelu przy aktywnym USB. Zgodne numery seryjne pozwalają na automatyczne sterowanie. Gdy któregoś numeru brakuje, aplikacja pokazuje telemetrię jedynego pasującego BTR17 lub prosi o wybór spośród kilku. Pierwsza zmiana ustawień przez BLE wymaga potwierdzenia dla wybranego źródła i sesji USB. CLI przyjmuje zgodę przez `--confirm-ble <ID>` na jedno wywołanie. Sprzeczne numery wykluczają kandydata.
 
 ---
 

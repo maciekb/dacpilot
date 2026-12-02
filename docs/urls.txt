@@ -64,6 +64,8 @@ docs/learn.md#peq-and-headphone-profiles
 docs/learn.md#sessions-and-the-system-tray
 docs/learn.md#usb-and-ble
 docs/reference/cli.md
+docs/reference/cli.md#--ble-device
+docs/reference/cli.md#--confirm-ble
 docs/reference/cli.md#--help
 docs/reference/cli.md#--json
 docs/reference/cli.md#--transport

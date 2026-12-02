@@ -33,6 +33,28 @@ impl DeviceConnection for ActiveTransportConnection {
         self.0.identity()
     }
 
+    fn usb_present(&self) -> bool {
+        matches!(&self.0, ActiveTransport::Usb(usb) if usb.companion_usb_is_live())
+    }
+
+    fn driver_id(&self) -> &str {
+        self.0.driver().id()
+    }
+
+    fn companion_target(&self) -> Option<dacpilot_transport::CompanionTarget> {
+        match &self.0 {
+            ActiveTransport::Usb(usb) => usb.companion_target(),
+            _ => None,
+        }
+    }
+
+    fn candidate(&self) -> Option<dacpilot_protocol::BleCandidate> {
+        match &self.0 {
+            ActiveTransport::Ble(ble) => ble.candidate().cloned(),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> TransportKind {
         self.0.kind()
     }
@@ -88,7 +110,7 @@ impl DeviceConnection for ActiveTransportConnection {
 }
 
 /// Production `DeviceConnector` adapter probing real BLE/USB HID hardware.
-struct HardwareDeviceConnector;
+pub(crate) struct HardwareDeviceConnector;
 
 impl DeviceConnector for HardwareDeviceConnector {
     fn connect(&self, mode: ConnectMode) -> BoxFuture<'_, Result<Box<dyn DeviceConnection>, String>> {
@@ -113,19 +135,30 @@ impl DeviceConnector for HardwareDeviceConnector {
             Ok(Box::new(ActiveTransportConnection(t)) as Box<dyn DeviceConnection>)
         })
     }
-    fn connect_companion<'a>(
+    fn discover_companion<'a>(
         &'a self,
-        usb: &'a dacpilot_transport::DeviceIdentity,
-    ) -> BoxFuture<'a, Result<Box<dyn DeviceConnection>, String>> {
+        target: &'a dacpilot_transport::CompanionTarget,
+        pinned: Option<&'a str>,
+        connect: bool,
+    ) -> BoxFuture<'a, Result<dacpilot_transport::CompanionScan<Box<dyn DeviceConnection>>, String>>
+    {
         Box::pin(async move {
-            let ble = BleBtr17Transport::connect_companion(Duration::from_secs(6), usb)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(
-                Box::new(ActiveTransportConnection(ActiveTransport::Ble(Box::new(
-                    ble,
-                )))) as Box<dyn DeviceConnection>,
+            let scan = BleBtr17Transport::discover_companion(
+                Duration::from_secs(3),
+                target,
+                pinned,
+                connect,
             )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(dacpilot_transport::CompanionScan {
+                candidates: scan.candidates,
+                connection: scan.connection.map(|ble| {
+                    Box::new(ActiveTransportConnection(ActiveTransport::Ble(Box::new(
+                        ble,
+                    )))) as Box<dyn DeviceConnection>
+                }),
+            })
         })
     }
 }
@@ -170,6 +203,14 @@ impl DesktopHost for TauriDesktopHost {
 
     fn load_profiles(&self) -> Vec<HeadphoneProfile> {
         profiles::load_profiles(&self.app)
+    }
+
+    fn show_ble_prompt(&self) {
+        if let Some(window) = self.app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
     }
 
     fn is_main_window_visible(&self) -> bool {

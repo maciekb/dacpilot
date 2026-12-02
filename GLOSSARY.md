@@ -7,12 +7,16 @@ DacPilot monitors and controls USB and Bluetooth DAC/AMP hardware from a desktop
 ### Hardware & Protocol
 
 **Device**:
-A physical DAC/AMP unit that can communicate with the host over one or more **Transports**. USB and BLE can operate together when both identify the same unit.
+A physical DAC/AMP unit that can communicate with the host over one or more **Transports**.
 _Avoid_: Hardware, dongle, peripheral
 
 **Transport**:
 One channel for control or telemetry between the host and a **Device** (Bluetooth Low Energy or USB HID).
 _Avoid_: Link, connection, mode
+
+**BLE companion**:
+A BLE source that supplies telemetry and settings alongside a **Device** using USB. A serial match identifies the same unit. A model match identifies a possible source of telemetry.
+_Avoid_: Paired Device, verified Device for a model match
 
 **Protocol Family**:
 A wire framing dialect shared by one or more **Device** models over a given **Transport**.

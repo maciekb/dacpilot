@@ -115,7 +115,19 @@ Choose how the CLI opens a connection. See [USB and BLE](../learn.md#usb-and-ble
 | `auto` (default) | Try USB HID first and fall back to BLE. |
 | `ble` | Connect over BLE. |
 | `usb` | Connect over USB HID. |
-| `hybrid` | Open USB HID and add BLE controls on supported Devices when both transports report the same Driver and serial number. Keep USB if BLE is unavailable or the match is ambiguous or missing. |
+| `hybrid` | Open USB HID for audio and PEQ. Matching serials also enable BLE control. With a missing serial on BTR17, read telemetry from the only eligible BLE companion. With several candidates, `status` lists their names and IDs. Conflicting serials exclude a candidate. |
+
+### `--ble-device`
+
+`--ble-device <ID>`
+
+Select the exact local peripheral ID printed by `dacpilot --transport hybrid status`. For example, `dacpilot --transport hybrid --ble-device <ID> status` reads that source. An unavailable or incompatible ID fails. See [USB and BLE](../learn.md#usb-and-ble).
+
+### `--confirm-ble`
+
+`--confirm-ble <ID>`
+
+Select a BLE companion by its full ID and authorize a settings change for this invocation. For example, `dacpilot --transport hybrid --confirm-ble <ID> gain high` sets high gain. The desktop app and subsequent CLI commands have independent permissions. Both selection flags require hybrid mode and are mutually exclusive. See [USB and BLE](../learn.md#usb-and-ble).
 
 ### `--json`
 

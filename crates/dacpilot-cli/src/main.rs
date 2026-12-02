@@ -15,6 +15,14 @@ struct Cli {
     #[arg(long, default_value = "auto")]
     transport: TransportArg,
 
+    /// Select a BLE peripheral for read-only model matching in hybrid mode.
+    #[arg(long, value_name = "ID", conflicts_with = "confirm_ble")]
+    ble_device: Option<String>,
+
+    /// Select a BLE peripheral and allow BLE settings writes for this hybrid invocation.
+    #[arg(long, value_name = "ID")]
+    confirm_ble: Option<String>,
+
     /// Print raw JSON output
     #[arg(long)]
     json: bool,
@@ -28,7 +36,7 @@ enum TransportArg {
     Auto,
     Ble,
     Usb,
-    /// Use USB and add BLE controls only when both transports identify the same unit.
+    /// Use USB audio and PEQ with BLE telemetry from a matching device.
     Hybrid,
 }
 
@@ -66,6 +74,41 @@ enum Commands {
     InspectBle,
 }
 
+impl Cli {
+    fn validate_selection(&self) -> Result<(), &'static str> {
+        if self.confirm_ble.is_none() && self.ble_device.is_none() {
+            return Ok(());
+        }
+        if !matches!(self.transport, TransportArg::Hybrid) {
+            return Err("--ble-device and --confirm-ble require --transport hybrid");
+        }
+        if matches!(
+            self.command,
+            Commands::Devices | Commands::InspectDfu { .. }
+        ) {
+            return Err("This command does not use a BLE device");
+        }
+        if self.ble_device.is_some() && self.command.writes_ble() {
+            return Err("Use --confirm-ble <ID> to authorize a BLE settings change");
+        }
+        Ok(())
+    }
+}
+
+impl Commands {
+    fn writes_ble(&self) -> bool {
+        !matches!(
+            self,
+            Self::Status
+                | Self::InspectBle
+                | Self::Devices
+                | Self::InspectDfu { .. }
+                | Self::Eq { .. }
+                | Self::EqPreset { .. }
+        )
+    }
+}
+
 fn parse_bool(s: &str) -> Result<bool, String> {
     match s.to_ascii_lowercase().as_str() {
         "on" | "1" | "true" | "yes" => Ok(true),
@@ -74,21 +117,31 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-async fn open_transport(arg: TransportArg) -> Result<ActiveTransport, Box<dyn std::error::Error>> {
-    let t = match arg {
+async fn open_transport(
+    cli: &Cli,
+) -> Result<(ActiveTransport, Vec<dacpilot_protocol::BleCandidate>), Box<dyn std::error::Error>> {
+    let t = match cli.transport {
         TransportArg::Auto => ActiveTransport::connect_auto(Duration::from_secs(6)).await?,
         TransportArg::Ble => ActiveTransport::Ble(Box::new(
             BleBtr17Transport::connect(Duration::from_secs(6)).await?,
         )),
         TransportArg::Usb => ActiveTransport::Usb(UsbBtr17Transport::connect()?),
-        TransportArg::Hybrid => ActiveTransport::connect_hybrid(Duration::from_secs(6)).await?,
+        TransportArg::Hybrid => {
+            return Ok(ActiveTransport::connect_hybrid_selected(
+                Duration::from_secs(6),
+                cli.confirm_ble.as_deref().or(cli.ble_device.as_deref()),
+                cli.confirm_ble.is_some(),
+            )
+            .await?)
+        }
     };
-    Ok(t)
+    Ok((t, Vec::new()))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    cli.validate_selection()?;
 
     if matches!(cli.command, Commands::Devices) {
         let info = DriverRegistry::global().supported_info();
@@ -150,11 +203,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let transport = open_transport(cli.transport).await?;
+    let (transport, candidates) = open_transport(&cli).await?;
 
+    if cli.command.writes_ble()
+        && matches!(transport, ActiveTransport::Usb(_))
+        && !candidates.is_empty()
+    {
+        let ids = candidates
+            .iter()
+            .map(|peer| format!("{} [{}]", peer.name, peer.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(
+            format!("Choose a BLE source with --confirm-ble <ID>. Candidates: {ids}").into(),
+        );
+    }
     match cli.command {
         Commands::Status => {
-            let st = transport.read_full_state().await?;
+            let mut st = transport.read_full_state().await?;
+            if !candidates.is_empty() && st.ble_companion.is_none() {
+                st.ble_companion = Some(dacpilot_protocol::BleCompanion {
+                    candidates,
+                    ..Default::default()
+                });
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
@@ -164,6 +236,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format!("{:?}", st.transport.unwrap())
                 };
                 println!("=== {} ({transport_label}) ===", st.model);
+                if let Some(info) = &st.ble_companion {
+                    if let Some(peer) = &info.selected {
+                        let mode = if info.verified {
+                            "serial verified"
+                        } else if info.write_confirmed {
+                            "model match, writes confirmed"
+                        } else {
+                            "model match, read only"
+                        };
+                        println!("  BLE source:        {} [{}] ({mode})", peer.name, peer.id);
+                    } else {
+                        println!("  Choose a BLE source with --ble-device <ID> (read) or --confirm-ble <ID> (write):");
+                        for peer in &info.candidates {
+                            println!("    {}  {}", peer.id, peer.name);
+                        }
+                    }
+                }
                 if let Some(name) = &st.device_name {
                     println!("  Device Name:       {name}");
                 }
@@ -399,4 +488,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_read_selection_and_write_consent_are_distinct() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("dacpilot").chain(args.iter().copied()))
+        };
+        let read = parse(&["--transport", "hybrid", "--ble-device", "peer", "status"]).unwrap();
+        assert_eq!(read.ble_device.as_deref(), Some("peer"));
+        assert!(read.confirm_ble.is_none());
+        assert!(read.validate_selection().is_ok());
+        let write = parse(&[
+            "--transport",
+            "hybrid",
+            "--confirm-ble",
+            "peer",
+            "gain",
+            "high",
+        ])
+        .unwrap();
+        assert!(write.validate_selection().is_ok());
+        assert!(
+            parse(&["--transport", "usb", "--confirm-ble", "peer", "status"])
+                .unwrap()
+                .validate_selection()
+                .is_err()
+        );
+        assert!(parse(&[
+            "--transport",
+            "hybrid",
+            "--ble-device",
+            "peer",
+            "gain",
+            "high"
+        ])
+        .unwrap()
+        .validate_selection()
+        .is_err());
+        assert!(parse(&[
+            "--transport",
+            "hybrid",
+            "--ble-device",
+            "a",
+            "--confirm-ble",
+            "b",
+            "status"
+        ])
+        .is_err());
+    }
 }

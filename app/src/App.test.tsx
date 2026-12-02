@@ -138,6 +138,8 @@ class FakeDacClient implements DacClient {
     this.state = { ...EMPTY_STATE };
     return this.state;
   }
+  discoverBle = vi.fn(async (_generation: number, _selection: string | null) => this.state);
+  answerBlePrompt = vi.fn(async (_generation: number, _token: number, _id: string, _allow: boolean) => {});
   async refreshState() {
     return this.state;
   }
@@ -210,6 +212,35 @@ class FakeDacClient implements DacClient {
 }
 
 describe("App over DacClient seam", () => {
+  it("selects a BLE source by full ID and answers only the current session prompt", async () => {
+    const first = { name: "BTR17", id: "host-12345678" };
+    const second = { name: "BTR17", id: "host-87654321" };
+    const initial: DeviceState = {
+      ...EMPTY_STATE, connected: true, transport: "usb_hid", session_generation: 9,
+      driver_id: "fiio-btr17", model: "FiiO BTR17", ble_control_linked: true,
+      capabilities: makeBleCapabilities(),
+      ble_companion: { candidates: [first, second], selected: first, verified: false,
+        write_confirmed: false, prompt: null, partial_profile: null },
+    };
+    const client = new FakeDacClient(initial);
+    const view = render(<App client={client} />);
+    expect(await screen.findByText("BLE · matched by model")).toBeTruthy();
+    expect(screen.getByText("Read only")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Read from BTR17 · 87654321" }));
+    expect(client.discoverBle).toHaveBeenCalledWith(9, second.id);
+    view.unmount();
+
+    client.state = { ...initial, ble_companion: { ...initial.ble_companion!,
+      prompt: { token: 17, action: "set volume to 22" } } };
+    render(<App client={client} />);
+    expect(await screen.findByRole("dialog", { name: /BTR17 · 12345678/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(client.answerBlePrompt).toHaveBeenCalledWith(9, 17, first.id, false);
+    fireEvent.click(screen.getByRole("button", { name: "Enable control and set volume to 22" }));
+    expect(client.answerBlePrompt).toHaveBeenCalledWith(9, 17, first.id, true);
+    expect(client.commands).toHaveLength(0);
+  });
+
   it("hides Device tab on BTR17 USB and never shows Jazz badge for USB preset 0", async () => {
     const usbState: DeviceState = {
       ...EMPTY_STATE,

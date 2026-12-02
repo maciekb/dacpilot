@@ -1300,3 +1300,17 @@ select,
   padding-block: 0.15rem;
   border-block-end: 1px solid var(--border-subtle);
 }
+
+.ble-source {
+  display: grid;
+  gap: var(--space-s);
+}
+
+.ble-prompt {
+  inline-size: min(29rem, calc(100% - 2 * var(--space-l)));
+  color: var(--fg);
+}
+
+.ble-prompt::backdrop {
+  background: color-mix(in oklch, oklch(0 0 none) 45%, transparent);
+}
