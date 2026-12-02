@@ -125,11 +125,13 @@ export function PeqEditor({
   });
 
   // Capture a clean Revert snapshot whenever transport or preset changes with loaded bands
-  const snapshotKey = `${state.connected}:${state.driver_id}:${state.transport}:${state.session_generation ?? 0}:${state.eq_preset}`;
+  const profileRevision = state.usb_unit?.profile_revision;
+  const snapshotKey = `${state.connected}:${state.driver_id}:${state.transport}:${state.session_generation ?? 0}:${state.eq_preset}:${profileRevision ?? 0}`;
   const target = useMemo(() => ({
     generation: state.session_generation ?? 0,
     preset: state.eq_preset,
-  }), [state.session_generation, state.eq_preset]);
+    profile_revision: profileRevision,
+  }), [state.session_generation, state.eq_preset, profileRevision]);
   const execute = async (command: DeviceCommand) => {
     const next = await client.executeCommand(command, target);
     if (btr17Usb && slot !== null && command.type === "apply_peq_bands" && next.eq_preset === slot

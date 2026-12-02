@@ -451,6 +451,9 @@ impl BleCompanion {
 pub struct UsbUnitSession {
     /// Stable while a BLE companion joins or leaves the same USB connection.
     pub connection: u64,
+    /// Advances after a verified profile replaces the active curve, including on the same slot.
+    #[serde(default)]
+    pub profile_revision: u64,
     pub id: Option<String>,
     pub deferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

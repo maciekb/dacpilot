@@ -33,7 +33,11 @@ fn write_profiles(app: &AppHandle, profiles: &[HeadphoneProfile]) -> Result<(), 
     let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
     let pending = path.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&pending, json).map_err(|error| error.to_string())?;
-    fs::rename(&pending, path).map_err(|error| error.to_string())
+    fs::rename(&pending, path).map_err(|error| error.to_string())?;
+    if let Some(tray) = app.try_state::<std::sync::Arc<crate::tray::TrayController>>() {
+        tray.set_profiles(app, profiles);
+    }
+    Ok(())
 }
 
 pub fn upsert_profile_in_list(

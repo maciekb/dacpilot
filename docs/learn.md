@@ -46,6 +46,8 @@ Updating a Headphone Profile keeps its slot assignments. Deleting it clears its 
 
 The system tray uses a **Tray Model** built from Device State and your preferences. Its controls let you change available settings, such as gain or EQ preset, without opening the main window.
 
+Choose a name under **Headphone Profiles** in the tray, or use the **Cycle Profile** shortcut. On a BTR17 over USB, both use the same USER slot as **Overview**. If the profile needs a slot, DacPilot opens the picker. Choose **Cancel** to keep listening to the current curve.
+
 ## Device commands
 
 A **Device Command** changes a setting available through the active Transport. For example, a Device with gain control accepts [`gain`](reference/cli.md#gain). Allowed values depend on the Device and its Capabilities.

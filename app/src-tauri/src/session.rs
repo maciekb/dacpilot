@@ -124,6 +124,7 @@ pub trait DesktopHost: Send + Sync {
     fn delete_profile(&self, id: &str) -> Result<Vec<HeadphoneProfile>, String>;
     fn is_main_window_visible(&self) -> bool;
     fn show_ble_prompt(&self) {}
+    fn notify_profile_feedback(&self, needs_attention: bool);
 }
 
 #[derive(Clone)]
@@ -295,10 +296,39 @@ pub struct UsbSlotChoice {
     automatic: bool,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct PeqTarget {
     generation: u64,
     preset: Option<u8>,
+    profile_revision: Option<u64>,
+}
+
+impl PeqTarget {
+    fn from_state(state: &DeviceState) -> Self {
+        Self {
+            generation: state.session_generation,
+            preset: state.eq_preset,
+            profile_revision: state.usb_unit.as_ref().map(|unit| unit.profile_revision),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProfileFeedback {
+    ChooseSlot {
+        profile: HeadphoneProfile,
+        connection: u64,
+        unit_id: String,
+        target: PeqTarget,
+    },
+    Applied {
+        profile: HeadphoneProfile,
+        state: Box<DeviceState>,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +360,7 @@ impl LinkLoss {
 struct SessionDevice {
     prompt_reply: Option<oneshot::Sender<bool>>,
     prompt_token: u64,
+    last_applied_profile: Option<String>,
     link: Option<ActiveLink>,
     state: DeviceState,
     /// Retain the last full USB observation even if an old write reports its interruption
@@ -355,6 +386,9 @@ impl SessionDevice {
         let same_usb = usb
             .zip(self.link.as_ref().and_then(ActiveLink::usb))
             .is_some_and(|(next, previous)| Arc::ptr_eq(next, previous));
+        if !same_usb {
+            self.last_applied_profile = None;
+        }
         state.session_generation = self.state.session_generation + 1;
         state.usb_unit = if same_usb {
             self.state.usb_unit.clone()
@@ -362,6 +396,7 @@ impl SessionDevice {
             usb.filter(|usb| usb.driver_id() == "fiio-btr17")
                 .map(|usb| UsbUnitSession {
                     connection: state.session_generation,
+                    profile_revision: 0,
                     id: usb
                         .companion_target()
                         .and_then(|target| target.identity)
@@ -529,7 +564,7 @@ pub struct SessionManager {
     close_to_tray: AtomicBool,
     auto_switch: AtomicBool,
     manual_disconnect: AtomicBool,
-    last_profile_idx: Mutex<usize>,
+    profile_feedback: Mutex<Vec<ProfileFeedback>>,
     usb_settle_delay: Duration,
 }
 
@@ -566,7 +601,7 @@ impl SessionManager {
             close_to_tray,
             auto_switch,
             manual_disconnect: AtomicBool::new(false),
-            last_profile_idx: Mutex::new(0),
+            profile_feedback: Mutex::new(Vec::new()),
             usb_settle_delay,
         })
     }
@@ -1167,10 +1202,7 @@ impl SessionManager {
             return published;
         };
         let name = profile.name.clone();
-        let target = PeqTarget {
-            generation: published.session_generation,
-            preset: published.eq_preset,
-        };
+        let target = PeqTarget::from_state(&published);
         let error = match self.apply_profile(profile, Some(target), None, true).await {
             Ok(state) => return state,
             Err(error) => error,
@@ -1672,6 +1704,17 @@ impl SessionManager {
         let generation = self.device.lock().await.state.session_generation;
         let commands = self.command_lock.lock().await;
         let device = self.device.lock().await;
+        if let Some(revision) = target.and_then(|t| t.profile_revision) {
+            if device
+                .state
+                .usb_unit
+                .as_ref()
+                .map(|unit| unit.profile_revision)
+                != Some(revision)
+            {
+                return Err("The active headphone profile changed.".into());
+            }
+        }
         if target.is_some_and(|target| {
             target.generation != device.state.session_generation
                 || target.preset != device.state.eq_preset
@@ -1795,6 +1838,7 @@ impl SessionManager {
     }
 
     /// Apply a saved headphone profile gated strictly on active `DeviceCapabilities`.
+    #[cfg(test)]
     pub async fn apply_headphone_profile(
         &self,
         profile: HeadphoneProfile,
@@ -2001,6 +2045,9 @@ impl SessionManager {
                 unit.automatic_notice = None;
             }
             device.state.eq_enabled = Some(true);
+            if let Some(unit) = &mut device.state.usb_unit {
+                unit.profile_revision += 1;
+            }
             device.state.eq_preset = Some(actual.slot);
             device.state.master_gain_db = Some(actual.master_gain_db);
             device.state.peq_bands = actual.bands;
@@ -2036,6 +2083,7 @@ impl SessionManager {
         if slot.is_some() && slot != device.state.eq_preset {
             return Err("The active USER slot changed while applying the profile.".into());
         }
+        device.last_applied_profile = Some(profile.id.clone());
         if let Some(info) = device.state.ble_companion.as_mut() {
             info.partial_profile = defer_ble.then_some(dacpilot_protocol::PartialProfile {
                 id: profile.id,
@@ -2084,18 +2132,75 @@ impl SessionManager {
         Ok(self.get_state().await)
     }
 
-    pub async fn cycle_next_profile(&self) -> Result<DeviceState, String> {
-        let list = self.host.load_profiles();
-        if list.is_empty() {
-            return Err("No saved headphone profiles to cycle".into());
+    pub async fn cycle_next_profile(&self) {
+        self.request_native_profile(None).await;
+    }
+
+    pub async fn request_native_profile(&self, id: Option<&str>) {
+        let outcome = self
+            .native_profile_outcome(id)
+            .await
+            .unwrap_or_else(|message| ProfileFeedback::Failed { message });
+        let needs_attention = !matches!(outcome, ProfileFeedback::Applied { .. });
+        self.profile_feedback.lock().await.push(outcome);
+        self.host.notify_profile_feedback(needs_attention);
+    }
+
+    pub async fn take_profile_feedback(&self) -> Vec<ProfileFeedback> {
+        std::mem::take(&mut *self.profile_feedback.lock().await)
+    }
+
+    async fn native_profile_outcome(&self, id: Option<&str>) -> Result<ProfileFeedback, String> {
+        let profiles = self.host.load_profiles();
+        if profiles.is_empty() {
+            return Err("No saved headphone profiles.".into());
         }
-        let chosen = {
-            let mut idx = self.last_profile_idx.lock().await;
-            let pos = *idx % list.len();
-            *idx = (pos + 1) % list.len();
-            list[pos].clone()
+        let device = self.device.lock().await;
+        let profile = match id {
+            Some(id) => profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or("This headphone profile is no longer in the library.")?,
+            None => {
+                let last = profiles
+                    .iter()
+                    .position(|p| Some(&p.id) == device.last_applied_profile.as_ref());
+                &profiles[last.map_or(0, |i| (i + 1) % profiles.len())]
+            }
         };
-        self.apply_headphone_profile(chosen).await
+        let target = PeqTarget::from_state(&device.state);
+        let unit = device.state.usb_unit.clone();
+        let eq_enabled = device.state.eq_enabled;
+        drop(device);
+        if let Some(unit) = unit {
+            let unit_id = unit
+                .id
+                .ok_or("Choose the connected BTR17 before applying a headphone profile.")?;
+            if self
+                .settings
+                .lock()
+                .await
+                .assigned_slot(&unit_id, &profile.id)
+                .is_none()
+            {
+                if eq_enabled == Some(false) {
+                    return Err("Enable EQ on the BTR17 and retry.".into());
+                }
+                return Ok(ProfileFeedback::ChooseSlot {
+                    profile: profile.clone(),
+                    connection: unit.connection,
+                    unit_id,
+                    target,
+                });
+            }
+        }
+        let state = self
+            .assign_and_apply_profile(profile.clone(), Some(target), None)
+            .await?;
+        Ok(ProfileFeedback::Applied {
+            profile: profile.clone(),
+            state: Box::new(state),
+        })
     }
 
     pub async fn danger_action(
@@ -2141,6 +2246,7 @@ mod tests {
     }
 
     struct FakeHost {
+        profile_needs_attention: AtomicBool,
         emitted_states: StdMutex<Vec<DeviceState>>,
         profiles: StdMutex<Vec<HeadphoneProfile>>,
         saved_settings: StdMutex<Vec<AppSettings>>,
@@ -2149,6 +2255,7 @@ mod tests {
     impl FakeHost {
         fn new(profiles: Vec<HeadphoneProfile>) -> Arc<Self> {
             Arc::new(Self {
+                profile_needs_attention: AtomicBool::new(false),
                 emitted_states: StdMutex::new(Vec::new()),
                 profiles: StdMutex::new(profiles),
                 saved_settings: StdMutex::new(Vec::new()),
@@ -2174,6 +2281,10 @@ mod tests {
         }
         fn load_profiles(&self) -> Vec<HeadphoneProfile> {
             self.profiles.lock().unwrap().clone()
+        }
+        fn notify_profile_feedback(&self, needs_attention: bool) {
+            self.profile_needs_attention
+                .store(needs_attention, Ordering::Relaxed);
         }
         fn save_profile(&self, profile: HeadphoneProfile) -> Result<Vec<HeadphoneProfile>, String> {
             let mut profiles = self.profiles.lock().unwrap();
@@ -2747,6 +2858,146 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chosen.usb_unit.unwrap().id.as_ref(), Some(&ids[1]));
+    }
+
+    fn ie_600_profile() -> HeadphoneProfile {
+        HeadphoneProfile {
+            id: "ie".into(),
+            name: "IE 600".into(),
+            master_gain_db: -2.0,
+            bands: default_flat_bands(),
+            gain: None,
+            dac_filter: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn tray_and_shortcut_apply_the_same_assigned_curve_as_the_window() {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let (session, host, _, writes) = btr17_session(serial, None, None);
+        let profile = ie_600_profile();
+        host.profiles.lock().unwrap().push(profile.clone());
+        remember_assignment(&session, "serial:home", "ie", 162).await;
+        session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let window = session
+            .apply_headphone_profile(profile.clone())
+            .await
+            .unwrap();
+        let expected = vec![
+            DeviceCommand::SetEqPreset { id: 162 },
+            DeviceCommand::ApplyPeqBands {
+                master_gain_db: -2.0,
+                bands: profile.bands.clone(),
+            },
+        ];
+        assert_eq!(*writes.lock().unwrap(), expected);
+        for from_tray in [true, false] {
+            writes.lock().unwrap().clear();
+            if from_tray {
+                let action = crate::tray::TrayAction::from_menu_id("profile:ie").unwrap();
+                crate::tray::dispatch_tray_action(&session, action).await;
+            } else {
+                session.cycle_next_profile().await;
+            }
+            assert_eq!(*writes.lock().unwrap(), expected);
+            let state = session.get_state().await;
+            assert_eq!(state.eq_preset, window.eq_preset);
+            assert_eq!(state.master_gain_db, window.master_gain_db);
+            assert_eq!(state.peq_bands, window.peq_bands);
+            assert!(matches!(session.take_profile_feedback().await.last(),
+                Some(ProfileFeedback::Applied { profile, state }) if profile.name == "IE 600" && state.eq_preset == Some(162)));
+        }
+    }
+
+    #[tokio::test]
+    async fn applying_from_the_tray_supersedes_a_delayed_edit_on_the_same_slot() {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let (session, host, _, writes) = btr17_session(serial, None, None);
+        host.profiles.lock().unwrap().push(ie_600_profile());
+        remember_assignment(&session, "serial:home", "ie", 160).await;
+        let before = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let pending = PeqTarget::from_state(&before);
+        let action = crate::tray::TrayAction::from_menu_id("profile:ie").unwrap();
+        crate::tray::dispatch_tray_action(&session, action).await;
+        assert_eq!(session.get_state().await.eq_preset, before.eq_preset);
+        writes.lock().unwrap().clear();
+        let error = session
+            .execute_checked(
+                DeviceCommand::SetMasterGain { gain_db: -6.0 },
+                Some(pending),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("profile"), "{error}");
+        assert!(writes.lock().unwrap().is_empty());
+        assert_eq!(session.get_state().await.master_gain_db, Some(-2.0));
+    }
+
+    #[tokio::test]
+    async fn unassigned_next_profile_waits_in_the_picker_and_physical_eq_off_expires() {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let switch = Arc::new(AtomicBool::new(true));
+        let (session, host, _, writes) =
+            btr17_with_candidates(serial, None, None, Arc::default(), Some(switch.clone()));
+        let ie = ie_600_profile();
+        let hd = HeadphoneProfile {
+            id: "hd".into(),
+            name: "HD 6XX".into(),
+            ..ie.clone()
+        };
+        host.profiles
+            .lock()
+            .unwrap()
+            .extend([ie.clone(), hd.clone()]);
+        remember_assignment(&session, "serial:home", "ie", 162).await;
+        session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let playing = session.apply_headphone_profile(ie).await.unwrap();
+        writes.lock().unwrap().clear();
+
+        for from_tray in [true, false, false] {
+            if from_tray {
+                let action = crate::tray::TrayAction::from_menu_id("profile:hd").unwrap();
+                crate::tray::dispatch_tray_action(&session, action).await;
+            } else {
+                session.cycle_next_profile().await;
+            }
+            assert!(matches!(session.take_profile_feedback().await.as_slice(),
+                [ProfileFeedback::ChooseSlot { profile, unit_id, target, .. }] if profile == &hd &&
+                unit_id == "serial:home" && target.preset == Some(162)));
+            assert_eq!(session.get_state().await.peq_bands, playing.peq_bands);
+            assert!(writes.lock().unwrap().is_empty());
+        }
+
+        switch.store(false, Ordering::Relaxed);
+        session.poll_once(true).await;
+        session.cycle_next_profile().await;
+        assert!(matches!(session.take_profile_feedback().await.as_slice(),
+            [ProfileFeedback::Failed { message }] if message.contains("Enable EQ") && message.contains("retry")));
+        switch.store(true, Ordering::Relaxed);
+        session.poll_once(true).await;
+        assert!(session.take_profile_feedback().await.is_empty());
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn assigned_tray_profile_with_physical_eq_off_brings_the_reason_to_the_window() {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let (session, host, _, writes) = btr17_with_candidates(
+            serial,
+            None,
+            None,
+            Arc::default(),
+            Some(Arc::new(AtomicBool::new(false))),
+        );
+        host.profiles.lock().unwrap().push(ie_600_profile());
+        remember_assignment(&session, "serial:home", "ie", 162).await;
+        session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let action = crate::tray::TrayAction::from_menu_id("profile:ie").unwrap();
+        crate::tray::dispatch_tray_action(&session, action).await;
+        assert!(matches!(session.take_profile_feedback().await.as_slice(),
+            [ProfileFeedback::Failed {message}] if message.contains("Enable EQ") && message.contains("retry")));
+        assert!(host.profile_needs_attention.load(Ordering::Relaxed));
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3421,13 +3672,7 @@ mod tests {
             .unwrap();
         let before = usb_writes.lock().unwrap().clone();
         let done = session
-            .complete_profile_settings(
-                PeqTarget {
-                    generation: tuned.session_generation,
-                    preset: tuned.eq_preset,
-                },
-                &profile.id,
-            )
+            .complete_profile_settings(PeqTarget::from_state(&tuned), &profile.id)
             .await
             .unwrap();
         assert_eq!(done.peq_bands[2], edited);
@@ -3469,13 +3714,7 @@ mod tests {
         let runner = session.clone();
         let request = tokio::spawn(async move {
             runner
-                .complete_profile_settings(
-                    PeqTarget {
-                        generation: linked.session_generation,
-                        preset: linked.eq_preset,
-                    },
-                    "phones",
-                )
+                .complete_profile_settings(PeqTarget::from_state(&linked), "phones")
                 .await
         });
         let (generation, prompt) = pending_prompt(&session).await;
@@ -3496,13 +3735,7 @@ mod tests {
         assert!(switched.ble_companion.unwrap().partial_profile.is_none());
         let returned = session.select_eq_preset_from_tray(160).await.unwrap();
         assert!(session
-            .complete_profile_settings(
-                PeqTarget {
-                    generation: returned.session_generation,
-                    preset: returned.eq_preset
-                },
-                "phones",
-            )
+            .complete_profile_settings(PeqTarget::from_state(&returned), "phones",)
             .await
             .is_err());
         assert!(writes.lock().unwrap().is_empty());
@@ -3640,10 +3873,7 @@ mod tests {
             .execute_command(DeviceCommand::SetEqPreset { id: 161 })
             .await
             .unwrap();
-        let target = PeqTarget {
-            generation: initial.session_generation,
-            preset: initial.eq_preset,
-        };
+        let target = PeqTarget::from_state(&initial);
         assert!(session
             .execute_checked(DeviceCommand::SaveUsbPeq, Some(target))
             .await
