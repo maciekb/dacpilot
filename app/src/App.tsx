@@ -226,7 +226,10 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
           )}
           {isUsb && state.ble_companion && (
             <BleCompanionPanel state={state} info={state.ble_companion} client={client}
-              onError={setError} profiles={profiles} applyProfile={applyProfile} />
+              onError={setError} busy={busy} completeProfileSettings={(id) => runCmd(
+                () => client.completeProfileSettings({ generation: state.session_generation ?? 0, preset: state.eq_preset }, id),
+                setState,
+              )} />
           )}
           {error && (
             <div className="banner-error row">

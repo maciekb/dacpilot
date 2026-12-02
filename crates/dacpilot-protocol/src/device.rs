@@ -426,6 +426,8 @@ pub struct BleWritePrompt {
 pub struct PartialProfile {
     pub id: String,
     pub name: String,
+    pub gain: Option<GainLevel>,
+    pub dac_filter: Option<u8>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

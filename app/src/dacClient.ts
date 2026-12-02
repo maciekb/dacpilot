@@ -43,6 +43,7 @@ export interface DacClient {
   listProfiles(): Promise<HeadphoneProfile[]>;
   saveProfile(profile: HeadphoneProfile): Promise<HeadphoneProfile[]>;
   deleteProfile(id: string): Promise<HeadphoneProfile[]>;
+  completeProfileSettings(target: PeqTarget, profileId: string): Promise<DeviceState>;
   applyProfile(profile: HeadphoneProfile, target?: PeqTarget): Promise<DeviceState>;
   parseAutoEq(text: string, name: string): Promise<PeqProfileData>;
   exportAutoEq(profile: PeqProfileData): Promise<string>;
@@ -77,6 +78,7 @@ export function createTauriDacClient(): DacClient {
     listProfiles: () => invoke<HeadphoneProfile[]>("list_profiles"),
     saveProfile: (profile) => invoke<HeadphoneProfile[]>("save_profile", { profile }),
     deleteProfile: (id) => invoke<HeadphoneProfile[]>("delete_profile", { id }),
+    completeProfileSettings: (target, profileId) => invoke<DeviceState>("complete_profile_settings", { target, profileId }),
     applyProfile: (profile, target) => invoke<DeviceState>("apply_profile", { profile, target }),
     parseAutoEq: (text, name) => invoke<PeqProfileData>("parse_autoeq_text", { text, name }),
     exportAutoEq: (profile) => invoke<string>("export_autoeq_text", { profile }),

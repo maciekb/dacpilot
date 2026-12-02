@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type { DacClient } from "./dacClient";
-import type { BleCandidate, BleCompanion, DeviceState, HeadphoneProfile } from "./types";
+import type { BleCandidate, BleCompanion, DeviceState } from "./types";
 
 interface Props {
   state: DeviceState;
   info: BleCompanion;
   client: DacClient;
   onError: (message: string) => void;
-  profiles: HeadphoneProfile[];
-  applyProfile: (profile: HeadphoneProfile) => Promise<void>;
+  busy: boolean;
+  completeProfileSettings: (id: string) => Promise<void>;
 }
 
 function peerLabel(peer: BleCandidate, candidates: BleCandidate[]) {
@@ -17,13 +17,17 @@ function peerLabel(peer: BleCandidate, candidates: BleCandidate[]) {
   return `${peer.name} · ${ambiguous ? peer.id : suffix}`;
 }
 
-export function BleCompanionPanel({ state, info, client, onError, profiles, applyProfile }: Props) {
+export function BleCompanionPanel({ state, info, client, onError, busy, completeProfileSettings }: Props) {
   const [scanning, setScanning] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const generation = state.session_generation ?? 0;
   const peer = info.selected;
   const prompt = info.prompt;
-  const partial = profiles.find((p) => p.id === info.partial_profile?.id);
+  const partial = info.partial_profile;
+  const skipped = partial && [
+    partial.gain !== null && "gain",
+    partial.dac_filter !== null && "DAC filter",
+  ].filter(Boolean).join(" and ");
   const label = peer && peerLabel(peer, info.candidates);
   const linked = state.ble_control_linked;
   const source = linked ? (info.verified ? "BLE · serial verified" : "BLE · matched by model")
@@ -74,9 +78,10 @@ export function BleCompanionPanel({ state, info, client, onError, profiles, appl
           ))}
         </div>
       )}
-      {info.partial_profile && <div className="actions" role="status">
-        <span>USB PEQ applied for {info.partial_profile.name}. BLE settings were skipped.</span>
-        {linked && partial && <button className="btn btn-sm" onClick={() => void applyProfile(partial)}>Apply profile</button>}
+      {partial && <div className="actions" role="status">
+        <span>USB EQ applied for {partial.name}. Skipped {skipped}.</span>
+        {linked && <button className="btn btn-sm" disabled={busy}
+          onClick={() => void completeProfileSettings(partial.id)}>Apply {skipped}</button>}
       </div>}
       {prompt && peer && <dialog ref={dialog} className="card ble-prompt" aria-labelledby="ble-prompt-title"
         onCancel={(event) => { event.preventDefault(); void answer(false); }}>

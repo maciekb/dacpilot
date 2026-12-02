@@ -298,6 +298,14 @@ struct SessionDevice {
     battery_revision: u64,
 }
 
+fn dismiss_settings_after_slot_change(state: &mut DeviceState, previous_slot: Option<u8>) {
+    if state.eq_preset != previous_slot {
+        if let Some(companion) = state.ble_companion.as_mut() {
+            companion.partial_profile = None;
+        }
+    }
+}
+
 impl SessionDevice {
     fn replace(&mut self, link: Option<ActiveLink>, mut state: DeviceState) -> Option<ActiveLink> {
         self.prompt_reply.take();
@@ -383,6 +391,7 @@ impl SessionDevice {
         next.session_generation = stamp.generation;
         next.usb_unit.clone_from(&self.state.usb_unit);
         next.ble_companion.clone_from(&self.state.ble_companion);
+        dismiss_settings_after_slot_change(&mut next, self.state.eq_preset);
         if stamp.battery_revision != self.battery_revision || next.battery_percent.is_none() {
             next.battery_percent = self.state.battery_percent;
         }
@@ -907,10 +916,10 @@ impl SessionManager {
         let published = self.publish_state().await;
 
         if apply_auto_profile
-            && !published
+            && published
                 .usb_unit
                 .as_ref()
-                .is_some_and(|unit| unit.id.is_none())
+                .is_none_or(|unit| unit.id.is_some())
         {
             let is_ble_only = link.kind() == TransportKind::Ble;
             let auto_profile_id = {
@@ -1389,8 +1398,32 @@ impl SessionManager {
         generation: u64,
         command: &DeviceCommand,
     ) -> Result<DeviceState, String> {
-        if self.device.lock().await.state.session_generation != generation {
-            return Err("The active device changed".into());
+        self.execute_on_for_profile(link, generation, command, None)
+            .await
+    }
+
+    async fn execute_on_for_profile(
+        &self,
+        link: &ActiveLink,
+        generation: u64,
+        command: &DeviceCommand,
+        completing_profile: Option<&str>,
+    ) -> Result<DeviceState, String> {
+        {
+            let device = self.device.lock().await;
+            if device.state.session_generation != generation {
+                return Err("The active device changed".into());
+            }
+            if let Some(id) = completing_profile {
+                let pending = device
+                    .state
+                    .ble_companion
+                    .as_ref()
+                    .and_then(|info| info.partial_profile.as_ref());
+                if pending.is_none_or(|profile| profile.id != id) {
+                    return Err("The pending profile settings changed".into());
+                }
+            }
         }
         let outcome = link.execute(command).await?;
         {
@@ -1398,7 +1431,23 @@ impl SessionManager {
             if device.state.session_generation != generation {
                 return Err("The active device changed during the command".into());
             }
+            let previous_slot = device.state.eq_preset;
             outcome.apply_to(&mut device.state);
+            dismiss_settings_after_slot_change(&mut device.state, previous_slot);
+            if completing_profile.is_some() {
+                if let Some(info) = device.state.ble_companion.as_mut() {
+                    if let Some(pending) = info.partial_profile.as_mut() {
+                        match command {
+                            DeviceCommand::SetGain { .. } => pending.gain = None,
+                            DeviceCommand::SetDacFilter { .. } => pending.dac_filter = None,
+                            _ => unreachable!("only gain and DAC filter can be deferred"),
+                        }
+                        if pending.gain.is_none() && pending.dac_filter.is_none() {
+                            info.partial_profile = None;
+                        }
+                    }
+                }
+            }
             device.revision += 1;
             device.committed_revision = device.revision;
         }
@@ -1520,12 +1569,50 @@ impl SessionManager {
                 info.partial_profile = defer_ble.then_some(dacpilot_protocol::PartialProfile {
                     id: profile.id,
                     name: profile.name,
+                    gain: profile.gain,
+                    dac_filter: profile.dac_filter,
                 });
                 drop(device);
                 return Ok(self.publish_state().await);
             }
         }
         Ok(state)
+    }
+
+    pub async fn complete_profile_settings(
+        &self,
+        target: PeqTarget,
+        profile_id: &str,
+    ) -> Result<DeviceState, String> {
+        let (_commands, link, generation) = self.command_target(Some(target)).await?;
+        if !link.is_hybrid() {
+            return Err("Connect the BLE companion to apply the remaining settings".into());
+        }
+        let pending = self
+            .get_state()
+            .await
+            .ble_companion
+            .and_then(|info| info.partial_profile)
+            .filter(|profile| profile.id == profile_id)
+            .ok_or("The pending profile settings changed")?;
+        self.authorize_ble_write(
+            generation,
+            format!("apply remaining settings for {}", pending.name),
+        )
+        .await?;
+        for command in [
+            pending.gain.map(|gain| DeviceCommand::SetGain { gain }),
+            pending
+                .dac_filter
+                .map(|id| DeviceCommand::SetDacFilter { id }),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.execute_on_for_profile(&link, generation, &command, Some(profile_id))
+                .await?;
+        }
+        Ok(self.get_state().await)
     }
 
     pub async fn cycle_next_profile(&self) -> Result<DeviceState, String> {
@@ -1804,6 +1891,7 @@ mod tests {
         Arc<SessionManager>,
         Arc<FakeHost>,
         Arc<StdMutex<Vec<DeviceCommand>>>,
+        Arc<StdMutex<Vec<DeviceCommand>>>,
     );
 
     fn btr17_session(
@@ -1827,6 +1915,8 @@ mod tests {
     ) -> Btr17Fixture {
         let host = FakeHost::new(vec![]);
         let ble_commands = Arc::new(StdMutex::new(Vec::new()));
+        let usb_commands = Arc::new(StdMutex::new(Vec::new()));
+        let usb_recorder = Arc::clone(&usb_commands);
         let recorder = Arc::clone(&ble_commands);
         let connector = Arc::new(FakeConnector {
             ids,
@@ -1838,7 +1928,7 @@ mod tests {
                         DeviceCapabilities::btr17_usb(),
                         usb_identity.clone(),
                         usb_gate.clone(),
-                        Arc::new(StdMutex::new(Vec::new())),
+                        usb_recorder.clone(),
                     ),
                     _ => (
                         TransportKind::Ble,
@@ -1884,6 +1974,7 @@ mod tests {
             ),
             host,
             ble_commands,
+            usb_commands,
         )
     }
 
@@ -1904,7 +1995,7 @@ mod tests {
     #[tokio::test]
     async fn preview_confirms_only_the_requested_action_and_expires_on_source_or_session_change() {
         let ids = Arc::new(StdMutex::new(vec!["first".into(), "second".into()]));
-        let (session, _, writes) = btr17_with_candidates(None, None, None, ids.clone());
+        let (session, _, writes, _) = btr17_with_candidates(None, None, None, ids.clone());
         let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
         let ambiguous = session
             .discover_ble(usb.session_generation, None)
@@ -1999,7 +2090,7 @@ mod tests {
 
     #[tokio::test]
     async fn defer_and_choose_on_the_same_usb_connection_without_granting_ble_writes() {
-        let (session, _, ble_commands) = btr17_session(None, None, None);
+        let (session, _, ble_commands, _) = btr17_session(None, None, None);
         let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
         let connection = usb.usb_unit.unwrap().connection;
         let deferred = session
@@ -2059,7 +2150,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_named_btr17_units_survive_restart_and_require_a_fresh_choice() {
-        let (session, host, _) = btr17_session(None, None, None);
+        let (session, host, _, _) = btr17_session(None, None, None);
         let mut ids = Vec::new();
         for name in ["Home BTR17", "Office BTR17"] {
             let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
@@ -2108,7 +2199,7 @@ mod tests {
 
     #[tokio::test]
     async fn serial_less_btr17_waits_for_identification_before_applying_profiles() {
-        let (session, host, _) = btr17_session(None, None, None);
+        let (session, host, _, usb_commands) = btr17_session(None, None, None);
         let profile = HeadphoneProfile {
             id: "phones".into(),
             name: "Phones".into(),
@@ -2125,12 +2216,13 @@ mod tests {
         assert_eq!(usb.master_gain_db, None);
         let error = session.apply_headphone_profile(profile).await.unwrap_err();
         assert!(error.contains("Choose the connected BTR17"));
+        assert!(usb_commands.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn automatic_usb_profile_skips_ble_until_deliberately_applied() {
         let serial = DeviceIdentity::from_serial("fiio-btr17", "home-unit");
-        let (session, host, writes) = btr17_session(serial, None, None);
+        let (session, host, writes, usb_writes) = btr17_session(serial, None, None);
         let profile = HeadphoneProfile {
             id: "phones".into(),
             name: "Phones".into(),
@@ -2170,7 +2262,27 @@ mod tests {
             *writes.lock().unwrap(),
             [DeviceCommand::SetVolume { value: 1 }]
         );
-        let done = session.apply_headphone_profile(profile).await.unwrap();
+        let mut edited = profile.bands[2].clone();
+        edited.gain_db = 4.5;
+        let tuned = session
+            .execute_command(DeviceCommand::SetPeqBand {
+                band: edited.clone(),
+            })
+            .await
+            .unwrap();
+        let before = usb_writes.lock().unwrap().clone();
+        let done = session
+            .complete_profile_settings(
+                PeqTarget {
+                    generation: tuned.session_generation,
+                    preset: tuned.eq_preset,
+                },
+                &profile.id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.peq_bands[2], edited);
+        assert_eq!(*usb_writes.lock().unwrap(), before);
         assert!(done.ble_companion.unwrap().partial_profile.is_none());
         assert_eq!(
             writes.lock().unwrap()[1..],
@@ -2181,6 +2293,69 @@ mod tests {
                 DeviceCommand::SetDacFilter { id: 3 }
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn changing_the_usb_slot_dismisses_remaining_profile_settings() {
+        let identity = DeviceIdentity::from_serial("fiio-btr17", "home-unit");
+        let (session, _, writes, _) = btr17_session(identity, None, None);
+        session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let profile = HeadphoneProfile {
+            id: "phones".into(),
+            name: "Phones".into(),
+            gain: Some(GainLevel::Low),
+            dac_filter: None,
+            bands: default_flat_bands(),
+            master_gain_db: -2.0,
+        };
+        let applied = session.apply_headphone_profile(profile).await.unwrap();
+        assert!(applied.ble_companion.unwrap().partial_profile.is_some());
+        // Re-selecting the same slot preserves the pending action.
+        session.select_eq_preset_from_tray(160).await.unwrap();
+        let linked = session
+            .discover_ble(applied.session_generation, None)
+            .await
+            .unwrap();
+        let runner = session.clone();
+        let request = tokio::spawn(async move {
+            runner
+                .complete_profile_settings(
+                    PeqTarget {
+                        generation: linked.session_generation,
+                        preset: linked.eq_preset,
+                    },
+                    "phones",
+                )
+                .await
+        });
+        let (generation, prompt) = pending_prompt(&session).await;
+        assert!(prompt.action.contains("Phones"));
+        session
+            .answer_ble_prompt(generation, prompt.token, "ble-one", false)
+            .await
+            .unwrap();
+        assert!(request.await.unwrap().is_err());
+        assert!(session
+            .get_state()
+            .await
+            .ble_companion
+            .unwrap()
+            .partial_profile
+            .is_some());
+        let switched = session.select_eq_preset_from_tray(161).await.unwrap();
+        assert!(switched.ble_companion.unwrap().partial_profile.is_none());
+        let returned = session.select_eq_preset_from_tray(160).await.unwrap();
+        assert!(session
+            .complete_profile_settings(
+                PeqTarget {
+                    generation: returned.session_generation,
+                    preset: returned.eq_preset
+                },
+                "phones",
+            )
+            .await
+            .is_err());
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2236,7 +2411,7 @@ mod tests {
                 DeviceIdentity::from_serial("fiio-btr15", "unit-1"),
             ),
         ] {
-            let (session, _, ble_commands) = btr17_session(usb_id, ble_id, None);
+            let (session, _, ble_commands, _) = btr17_session(usb_id, ble_id, None);
             session.connect_mode(ConnectMode::Ble).await.unwrap();
             let attached = session.connect_mode(ConnectMode::Usb).await.unwrap();
             assert!(!attached.ble_control_linked);
@@ -2263,7 +2438,7 @@ mod tests {
     async fn late_usb_read_after_companion_loss_cannot_reconnect_a_closed_session() {
         let identity = DeviceIdentity::from_serial("fiio-btr17", "unit-1");
         let gate = Arc::new(ReadGate::default());
-        let (session, host, _) = btr17_session(identity.clone(), identity, Some(gate.clone()));
+        let (session, host, _, _) = btr17_session(identity.clone(), identity, Some(gate.clone()));
         let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
         let state = session
             .upgrade_usb_with_ble_companion(usb.session_generation)
@@ -2304,7 +2479,7 @@ mod tests {
     #[tokio::test]
     async fn late_refresh_preserves_command_and_old_preset_edits_are_rejected() {
         let gate = Arc::new(ReadGate::default());
-        let (session, host, _) = btr17_session(None, None, Some(gate.clone()));
+        let (session, host, _, _) = btr17_session(None, None, Some(gate.clone()));
         let initial = session.connect_mode(ConnectMode::Usb).await.unwrap();
         gate.armed.store(true, Ordering::SeqCst);
         let reader = Arc::clone(&session);
