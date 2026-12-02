@@ -77,7 +77,7 @@ export function PeqEditor({
     ? state.eq_enabled === false
     : state.eq_preset === 0);
   const btr17Usb = isUsb && state.driver_id === "fiio-btr17";
-  const connection = state.session_generation ?? 0;
+  const connection = state.usb_unit?.connection ?? state.session_generation ?? 0;
   const draftKey = `${connection}/${state.eq_preset}`;
   const slot = state.eq_preset;
   const slotLabel = `USER${(slot ?? 0) - 159}`;

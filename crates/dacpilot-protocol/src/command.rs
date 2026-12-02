@@ -318,7 +318,10 @@ impl DeviceCommand {
             | Self::SetMasterGain { .. }
             | Self::ApplyPeqBands { .. }
             | Self::ResetEq => caps.has_peq && caps.peq_bands > 0,
-            Self::SaveUsbPeq => caps.has_peq && caps.peq_needs_save_to_dac,
+            // BTR17 uses the verified, slot-addressed save operation.
+            Self::SaveUsbPeq => {
+                caps.has_peq && caps.peq_needs_save_to_dac && !caps.peq_switch_on_device
+            }
             Self::SetBrightness { .. }
             | Self::SetScreenTimeout { .. }
             | Self::SetWakeScreenPowerOnly { .. } => caps.has_display,
@@ -606,7 +609,8 @@ mod tests {
         assert!(DeviceCommand::SetVolume { value: 40 }.is_supported_by(&ka17_caps));
 
         assert!(!DeviceCommand::SaveUsbPeq.is_supported_by(&ble_caps));
-        assert!(DeviceCommand::SaveUsbPeq.is_supported_by(&usb_caps));
+        assert!(!DeviceCommand::SaveUsbPeq.is_supported_by(&usb_caps));
+        assert!(DeviceCommand::SaveUsbPeq.is_supported_by(&ka17_caps));
 
         assert!(DeviceCommand::SetEqPreset { id: 160 }.is_supported_by(&usb_caps));
         assert!(!DeviceCommand::SetEqEnabled { enabled: true }.is_supported_by(&usb_caps));

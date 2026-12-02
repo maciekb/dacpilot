@@ -588,6 +588,15 @@ describe("PEQ edits on USB", () => {
     expect(client.commands).toEqual([]);
   });
 
+  it("keeps the active USB draft when BLE joins the same connection", () => {
+    const { props, screen: view } = editor(true);
+    const unit = { connection: 7, id: null, deferred: true };
+    view.rerender(<TestEditor {...props} state={{ ...props.state, usb_unit: unit }} />);
+    fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-4" } });
+    view.rerender(<TestEditor {...props} state={{ ...props.state, usb_unit: unit, ble_control_linked: true, session_generation: 9 }} />);
+    expect((screen.getByLabelText("Master Gain Preamp") as HTMLInputElement).value).toBe("-4");
+  });
+
   it("uses the reset curve as the draft after auditioning it", async () => {
     const { client } = editor(true);
     fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-4" } });

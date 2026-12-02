@@ -3196,7 +3196,7 @@ mod tests {
         assert_eq!(hybrid.eq_preset, Some(0), "USB owns UAC PEQ preset");
         assert!(hybrid.display.sections.device_tab);
 
-        // 3. Command routing: DAC Filter & Brightness -> BLE; UAC PEQ Preset & Save -> USB
+        // 3. Hybrid writes route DAC controls through BLE and UAC PEQ through USB.
         session
             .execute_command(DeviceCommand::SetDacFilter { id: 3 })
             .await
@@ -3205,10 +3205,10 @@ mod tests {
             .execute_command(DeviceCommand::SetEqPreset { id: 160 })
             .await
             .unwrap();
-        session
+        assert!(session
             .execute_command(DeviceCommand::SaveUsbPeq)
             .await
-            .unwrap();
+            .is_err());
 
         let profile = HeadphoneProfile {
             id: "hd600".into(),
@@ -3238,7 +3238,7 @@ mod tests {
             assert!(usb_cmds
                 .iter()
                 .any(|c| matches!(c, DeviceCommand::SetEqPreset { id: 160 })));
-            assert!(usb_cmds
+            assert!(!usb_cmds
                 .iter()
                 .any(|c| matches!(c, DeviceCommand::SaveUsbPeq)));
             assert!(usb_cmds
