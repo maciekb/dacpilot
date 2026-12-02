@@ -88,7 +88,12 @@ impl DeviceConnection for ActiveTransportConnection {
     }
 
     fn execute_danger(&self, action: DangerAction) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.0.execute_danger(action).await.map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            self.0
+                .execute_danger(action)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn subscribe_ble_battery(&self) -> Option<broadcast::Receiver<u8>> {
@@ -113,7 +118,10 @@ impl DeviceConnection for ActiveTransportConnection {
 pub(crate) struct HardwareDeviceConnector;
 
 impl DeviceConnector for HardwareDeviceConnector {
-    fn connect(&self, mode: ConnectMode) -> BoxFuture<'_, Result<Box<dyn DeviceConnection>, String>> {
+    fn connect(
+        &self,
+        mode: ConnectMode,
+    ) -> BoxFuture<'_, Result<Box<dyn DeviceConnection>, String>> {
         Box::pin(async move {
             let t = match mode {
                 ConnectMode::Ble => ActiveTransport::Ble(Box::new(

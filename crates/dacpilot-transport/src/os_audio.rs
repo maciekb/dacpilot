@@ -155,8 +155,7 @@ mod macos {
     const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
     const K_AUDIO_HARDWARE_PROPERTY_DEVICES: AudioObjectPropertySelector =
         u32::from_be_bytes(*b"dev#");
-    const K_AUDIO_OBJECT_PROPERTY_NAME: AudioObjectPropertySelector =
-        u32::from_be_bytes(*b"lnam");
+    const K_AUDIO_OBJECT_PROPERTY_NAME: AudioObjectPropertySelector = u32::from_be_bytes(*b"lnam");
     const K_AUDIO_DEVICE_PROPERTY_STREAMS: AudioObjectPropertySelector =
         u32::from_be_bytes(*b"stm#");
     const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: AudioObjectPropertySelector =
@@ -316,9 +315,8 @@ mod macos {
             m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
         };
         let mut size: u32 = 0;
-        let status = unsafe {
-            AudioObjectGetPropertyDataSize(device_id, &addr, 0, ptr::null(), &mut size)
-        };
+        let status =
+            unsafe { AudioObjectGetPropertyDataSize(device_id, &addr, 0, ptr::null(), &mut size) };
         if status != 0 || size == 0 {
             return Vec::new();
         }
@@ -412,9 +410,7 @@ mod macos {
             let asbd = streams.first().copied().and_then(get_stream_asbd);
             let sample_rate_hz = get_nominal_sample_rate(device_id)
                 .or_else(|| asbd.map(|a| a.m_sample_rate.round() as u32))?;
-            let bit_depth = asbd
-                .map(|a| a.m_bits_per_channel as u16)
-                .filter(|&b| b > 0);
+            let bit_depth = asbd.map(|a| a.m_bits_per_channel as u16).filter(|&b| b > 0);
             let channels = asbd
                 .map(|a| a.m_channels_per_frame as u16)
                 .filter(|&c| c > 0);
@@ -480,7 +476,8 @@ mod linux {
             let rank = if expected_usbid.as_deref() == Some(usbid.as_str()) {
                 Some(0)
             } else {
-                match_hint_rank(first_line, name_hints).or_else(|| match_hint_rank(&card_id, name_hints))
+                match_hint_rank(first_line, name_hints)
+                    .or_else(|| match_hint_rank(&card_id, name_hints))
             };
             let Some(rank) = rank else {
                 continue;

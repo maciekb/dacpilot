@@ -213,12 +213,8 @@ impl TrayModel {
             None => "Volume: —".into(),
         });
 
-        let gain_low_checked = layout
-            .has_gain
-            .then(|| state.gain == Some(GainLevel::Low));
-        let gain_high_checked = layout
-            .has_gain
-            .then(|| state.gain == Some(GainLevel::High));
+        let gain_low_checked = layout.has_gain.then(|| state.gain == Some(GainLevel::Low));
+        let gain_high_checked = layout.has_gain.then(|| state.gain == Some(GainLevel::High));
 
         let mut eq_off_checked = None;
         let mut eq_presets = Vec::new();
@@ -880,7 +876,9 @@ mod tests {
                 assert!(patches.iter().any(|p| matches!(p, TrayPatch::Title(_))));
             }
             TrayUpdate::Rebuild(_) => {
-                panic!("routine telemetry tick must patch in-place so open macOS menus stay focused")
+                panic!(
+                    "routine telemetry tick must patch in-place so open macOS menus stay focused"
+                )
             }
         }
     }
@@ -925,7 +923,10 @@ mod tests {
             ..Default::default()
         };
         let ka17_model = TrayModel::from_state(&ka17, &settings);
-        assert!(matches!(usb_model.diff(&ka17_model), TrayUpdate::Rebuild(_)));
+        assert!(matches!(
+            usb_model.diff(&ka17_model),
+            TrayUpdate::Rebuild(_)
+        ));
         assert_eq!(ka17_model.gain_high_checked, Some(true));
         assert!(!ka17_model.dac_filters.is_empty());
         assert_eq!(ka17_model.volume_text.as_deref(), Some("Volume: 30 / 60"));

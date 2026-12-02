@@ -187,14 +187,38 @@ pub struct DacFilterInfo {
 }
 
 pub const BTR17_DAC_FILTERS: &[DacFilterInfo] = &[
-    DacFilterInfo { id: 0, name: "Minimum phase" },
-    DacFilterInfo { id: 1, name: "Apodizing fast" },
-    DacFilterInfo { id: 2, name: "Fast-linear phase" },
-    DacFilterInfo { id: 3, name: "Low ripple fast" },
-    DacFilterInfo { id: 4, name: "Slow-linear phase" },
-    DacFilterInfo { id: 5, name: "Fast-minimum" },
-    DacFilterInfo { id: 6, name: "Slow-minimum" },
-    DacFilterInfo { id: 7, name: "Low Dispersion S" },
+    DacFilterInfo {
+        id: 0,
+        name: "Minimum phase",
+    },
+    DacFilterInfo {
+        id: 1,
+        name: "Apodizing fast",
+    },
+    DacFilterInfo {
+        id: 2,
+        name: "Fast-linear phase",
+    },
+    DacFilterInfo {
+        id: 3,
+        name: "Low ripple fast",
+    },
+    DacFilterInfo {
+        id: 4,
+        name: "Slow-linear phase",
+    },
+    DacFilterInfo {
+        id: 5,
+        name: "Fast-minimum",
+    },
+    DacFilterInfo {
+        id: 6,
+        name: "Slow-minimum",
+    },
+    DacFilterInfo {
+        id: 7,
+        name: "Low Dispersion S",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,24 +229,96 @@ pub struct EqPresetInfo {
 }
 
 pub const BTR17_EQ_PRESETS: &[EqPresetInfo] = &[
-    EqPresetInfo { id: 0, label: "Jazz", custom: false },
-    EqPresetInfo { id: 1, label: "Pop", custom: false },
-    EqPresetInfo { id: 2, label: "Rock", custom: false },
-    EqPresetInfo { id: 3, label: "Dance", custom: false },
-    EqPresetInfo { id: 4, label: "R&B", custom: false },
-    EqPresetInfo { id: 5, label: "Classic", custom: false },
-    EqPresetInfo { id: 6, label: "Hip-Hop", custom: false },
-    EqPresetInfo { id: 160, label: "USER1", custom: true },
-    EqPresetInfo { id: 161, label: "USER2", custom: true },
-    EqPresetInfo { id: 162, label: "USER3", custom: true },
-    EqPresetInfo { id: 163, label: "USER4", custom: true },
-    EqPresetInfo { id: 164, label: "USER5", custom: true },
-    EqPresetInfo { id: 165, label: "USER6", custom: true },
-    EqPresetInfo { id: 166, label: "USER7", custom: true },
-    EqPresetInfo { id: 167, label: "USER8", custom: true },
-    EqPresetInfo { id: 168, label: "USER9", custom: true },
-    EqPresetInfo { id: 169, label: "USER10", custom: true },
-    EqPresetInfo { id: 240, label: "Bypass", custom: false },
+    EqPresetInfo {
+        id: 0,
+        label: "Jazz",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 1,
+        label: "Pop",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 2,
+        label: "Rock",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 3,
+        label: "Dance",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 4,
+        label: "R&B",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 5,
+        label: "Classic",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 6,
+        label: "Hip-Hop",
+        custom: false,
+    },
+    EqPresetInfo {
+        id: 160,
+        label: "USER1",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 161,
+        label: "USER2",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 162,
+        label: "USER3",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 163,
+        label: "USER4",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 164,
+        label: "USER5",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 165,
+        label: "USER6",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 166,
+        label: "USER7",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 167,
+        label: "USER8",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 168,
+        label: "USER9",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 169,
+        label: "USER10",
+        custom: true,
+    },
+    EqPresetInfo {
+        id: 240,
+        label: "Bypass",
+        custom: false,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,13 +329,34 @@ pub struct BtCodecBitInfo {
 
 /// Bitmask mapping for `0x080301` (enabled BT codecs) and `0x080401` (supported BT codecs).
 pub const BTR17_BT_CODEC_BITS: &[BtCodecBitInfo] = &[
-    BtCodecBitInfo { bit: 1, label: "aptX Adaptive" },
-    BtCodecBitInfo { bit: 2, label: "AAC" },
-    BtCodecBitInfo { bit: 4, label: "LDAC" },
-    BtCodecBitInfo { bit: 8, label: "aptX" },
-    BtCodecBitInfo { bit: 16, label: "aptX-LL" },
-    BtCodecBitInfo { bit: 32, label: "aptX-HD" },
-    BtCodecBitInfo { bit: 64, label: "LHDC" },
+    BtCodecBitInfo {
+        bit: 1,
+        label: "aptX Adaptive",
+    },
+    BtCodecBitInfo {
+        bit: 2,
+        label: "AAC",
+    },
+    BtCodecBitInfo {
+        bit: 4,
+        label: "LDAC",
+    },
+    BtCodecBitInfo {
+        bit: 8,
+        label: "aptX",
+    },
+    BtCodecBitInfo {
+        bit: 16,
+        label: "aptX-LL",
+    },
+    BtCodecBitInfo {
+        bit: 32,
+        label: "aptX-HD",
+    },
+    BtCodecBitInfo {
+        bit: 64,
+        label: "LHDC",
+    },
 ];
 
 /// Saved local headphone profile combining PEQ, Master Gain, Gain level, and ESS DAC filter.
@@ -711,7 +828,10 @@ mod tests {
         };
         usb_off.sync_derived();
         assert_eq!(usb_off.eq_preset_label(), Some("OFF"));
-        assert_eq!(usb_off.display.active_eq_preset_label.as_deref(), Some("OFF"));
+        assert_eq!(
+            usb_off.display.active_eq_preset_label.as_deref(),
+            Some("OFF")
+        );
         assert!(!usb_off.display.sections.device_tab);
         assert!(usb_off.display.sections.peq_tab);
         assert_eq!(usb_off.tray_title(), "BTR17 USB · EQ OFF");
@@ -727,7 +847,10 @@ mod tests {
             ..Default::default()
         };
         ble_jazz.sync_derived();
-        assert_eq!(ble_jazz.display.active_eq_preset_label.as_deref(), Some("Jazz"));
+        assert_eq!(
+            ble_jazz.display.active_eq_preset_label.as_deref(),
+            Some("Jazz")
+        );
         assert_eq!(ble_jazz.display.codec_label, "aptX-HD");
         assert!(ble_jazz.display.sections.device_tab);
     }
@@ -777,7 +900,10 @@ mod tests {
         // USB owns UAC PEQ & audio format
         assert_eq!(merged.eq_enabled, Some(false));
         assert_eq!(merged.eq_preset, Some(0));
-        assert_eq!(merged.display.active_eq_preset_label.as_deref(), Some("OFF"));
+        assert_eq!(
+            merged.display.active_eq_preset_label.as_deref(),
+            Some("OFF")
+        );
         assert_eq!(merged.display.usb_stream_label, "96 kHz / 16-bit");
         // BLE supplies volume, gain, DAC filter, display, battery, firmware
         assert_eq!(merged.firmware_version.as_deref(), Some("1.28"));

@@ -96,10 +96,7 @@ impl UsbBtr17Transport {
         audio_reader: AudioFormatReader,
         enable_pacing: bool,
     ) -> Self {
-        let initial_bands = driver
-            .capabilities(TransportKind::UsbHid)
-            .peq_bands
-            .max(1);
+        let initial_bands = driver.capabilities(TransportKind::UsbHid).peq_bands.max(1);
         Self {
             driver,
             link,
@@ -127,7 +124,9 @@ impl UsbBtr17Transport {
     fn protocol(&self) -> Result<ProtocolFamily, TransportError> {
         self.driver
             .usb_protocol()
-            .ok_or(TransportError::UnsupportedOnTransport(TransportKind::UsbHid))
+            .ok_or(TransportError::UnsupportedOnTransport(
+                TransportKind::UsbHid,
+            ))
     }
 
     fn pace(&self, ms: u64) {
@@ -146,7 +145,9 @@ impl UsbBtr17Transport {
         // Fail fast before opening/writing if the driver's USB protocol is not implemented.
         let protocol = driver
             .usb_protocol()
-            .ok_or(TransportError::UnsupportedOnTransport(TransportKind::UsbHid))?;
+            .ok_or(TransportError::UnsupportedOnTransport(
+                TransportKind::UsbHid,
+            ))?;
         let caps = driver.capabilities(TransportKind::UsbHid);
         usb_full_state_status_plan(protocol, &caps)?;
 
@@ -191,7 +192,10 @@ impl UsbBtr17Transport {
 
     pub fn is_present() -> bool {
         HidApi::new()
-            .map(|api| api.device_list().any(|info| match_usb_driver(info).is_some()))
+            .map(|api| {
+                api.device_list()
+                    .any(|info| match_usb_driver(info).is_some())
+            })
             .unwrap_or(false)
     }
 
@@ -488,7 +492,8 @@ mod tests {
                 _ => vec![],
             }
         });
-        let usb = UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+        let usb =
+            UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
         let st = usb.read_full_state().unwrap();
 
         assert_eq!(st.eq_preset, Some(0));
@@ -515,7 +520,9 @@ mod tests {
                     hid_cmd::EQ_PRESET,
                     &[preset_for_cb.load(Ordering::Relaxed)],
                 )],
-                hid_cmd::MASTER_GAIN => vec![usb_rsp(hid_cmd::MASTER_GAIN, &(-15i16).to_be_bytes())],
+                hid_cmd::MASTER_GAIN => {
+                    vec![usb_rsp(hid_cmd::MASTER_GAIN, &(-15i16).to_be_bytes())]
+                }
                 hid_cmd::PEQ_BAND => {
                     let idx = req[7];
                     let band = dacpilot_protocol::PeqBand {
@@ -530,7 +537,8 @@ mod tests {
                 _ => vec![],
             }
         });
-        let usb = UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+        let usb =
+            UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
 
         // Initial full state detects 3 bands, preset 0 -> OFF
         let mut st = usb.read_full_state().unwrap();
@@ -560,9 +568,9 @@ mod tests {
             UsbBtr17Transport::from_raw_link(q5k, Box::new(qlink), Box::new(|_| None), false);
         assert!(matches!(
             qusb.read_full_state(),
-            Err(TransportError::Protocol(ProtocolError::UnsupportedProtocol(
-                ProtocolFamily::Qudelix
-            )))
+            Err(TransportError::Protocol(
+                ProtocolError::UnsupportedProtocol(ProtocolFamily::Qudelix)
+            ))
         ));
         assert!(qwritten.lock().unwrap().is_empty());
 
@@ -570,7 +578,9 @@ mod tests {
         let (blink, bwritten, _) = FakeUsbRawLink::new(|_| vec![]);
         let busb =
             UsbBtr17Transport::from_raw_link(btr17, Box::new(blink), Box::new(|_| None), false);
-        assert!(busb.execute(&DeviceCommand::SetVolume { value: 30 }).is_err());
+        assert!(busb
+            .execute(&DeviceCommand::SetVolume { value: 30 })
+            .is_err());
         assert!(bwritten.lock().unwrap().is_empty());
     }
 }

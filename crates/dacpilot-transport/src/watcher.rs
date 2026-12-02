@@ -306,7 +306,10 @@ mod tests {
             Box::pin(async move { v })
         }
 
-        fn probe_ble(&self, _scan_timeout: Duration) -> BoxFuture<'_, Result<bool, TransportError>> {
+        fn probe_ble(
+            &self,
+            _scan_timeout: Duration,
+        ) -> BoxFuture<'_, Result<bool, TransportError>> {
             self.ble_calls.fetch_add(1, Ordering::Relaxed);
             let v = self.ble.load(Ordering::Relaxed);
             Box::pin(async move { Ok(v) })
@@ -345,8 +348,7 @@ mod tests {
     #[tokio::test]
     async fn watcher_emits_usb_attach_detach_and_falls_back_to_ble() {
         let probe = FakeProbe::new(true, true);
-        let (watcher, mut rx) =
-            DeviceWatcher::start_with_probe(true, probe.clone(), fast_timing());
+        let (watcher, mut rx) = DeviceWatcher::start_with_probe(true, probe.clone(), fast_timing());
 
         let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
             .await
@@ -393,8 +395,7 @@ mod tests {
     #[tokio::test]
     async fn watcher_retries_usb_attached_until_usb_connected() {
         let probe = FakeProbe::new(true, false);
-        let (watcher, mut rx) =
-            DeviceWatcher::start_with_probe(true, probe, fast_timing());
+        let (watcher, mut rx) = DeviceWatcher::start_with_probe(true, probe, fast_timing());
 
         let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
             .await
@@ -418,8 +419,7 @@ mod tests {
     #[tokio::test]
     async fn watcher_probes_ble_companion_while_usb_connected() {
         let probe = FakeProbe::new(true, true);
-        let (watcher, mut rx) =
-            DeviceWatcher::start_with_probe(true, probe.clone(), fast_timing());
+        let (watcher, mut rx) = DeviceWatcher::start_with_probe(true, probe.clone(), fast_timing());
 
         let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
             .await
