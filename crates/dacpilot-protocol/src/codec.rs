@@ -627,7 +627,12 @@ pub fn ble_encode_command(
     let steps = match family {
         ProtocolFamily::FiioGaiaV3_4 => match &normalized {
             DeviceCommand::SetVolume { value } => {
-                vec![BleExchangeStep::single_v3_4(cmd_v3_4::SET_VOLUME, &[*value], 1500, 0)]
+                vec![BleExchangeStep::single_v3_4(
+                    cmd_v3_4::SET_VOLUME,
+                    &[*value],
+                    1500,
+                    0,
+                )]
             }
             DeviceCommand::SetVolumeLimit { limit } => vec![BleExchangeStep::single_v3_4(
                 cmd_v3_4::SET_VOLUME_LIMIT,
@@ -729,7 +734,12 @@ pub fn ble_encode_command(
             }
             DeviceCommand::ResetEq => {
                 post_sync = PostWriteSync::ReloadPeq { delay_ms: 120 };
-                vec![BleExchangeStep::single_v3_4(cmd_v3_4::RESET_EQ, &[], 1500, 0)]
+                vec![BleExchangeStep::single_v3_4(
+                    cmd_v3_4::RESET_EQ,
+                    &[],
+                    1500,
+                    0,
+                )]
             }
             DeviceCommand::SaveUsbPeq => return Err(unsupported(normalized.name())),
             DeviceCommand::SetBrightness { level } => vec![BleExchangeStep::single_v3_4(
@@ -819,7 +829,12 @@ pub fn ble_encode_command(
         },
         ProtocolFamily::FiioGaiaV3_1 => match &normalized {
             DeviceCommand::SetVolume { value } => {
-                vec![BleExchangeStep::single_v3_1(cmd_v3_1::SET_VOLUME, &[*value], 1200, 0)]
+                vec![BleExchangeStep::single_v3_1(
+                    cmd_v3_1::SET_VOLUME,
+                    &[*value],
+                    1200,
+                    0,
+                )]
             }
             DeviceCommand::SetVolumeSteps { steps } => vec![BleExchangeStep::single_v3_1(
                 cmd_v3_1::SET_VOLUME_STEPS,
@@ -1111,13 +1126,12 @@ pub fn usb_encode_command(
     };
 
     let mut post_sync = PostWriteSync::None;
-    let step = |report: [u8; BTR17_HID_REPORT_LEN], timeout_ms: u64, pacing_ms: u64| {
-        UsbExchangeStep {
+    let step =
+        |report: [u8; BTR17_HID_REPORT_LEN], timeout_ms: u64, pacing_ms: u64| UsbExchangeStep {
             report,
             timeout_ms,
             pacing_ms,
-        }
-    };
+        };
 
     let steps = match &normalized {
         DeviceCommand::SetVolume { value } => {
@@ -1371,7 +1385,10 @@ mod tests {
             DeviceCommand::SetEqPreset { id: 160 },
         )
         .unwrap();
-        assert_eq!(ble_plan.post_sync, PostWriteSync::ReloadPeq { delay_ms: 80 });
+        assert_eq!(
+            ble_plan.post_sync,
+            PostWriteSync::ReloadPeq { delay_ms: 80 }
+        );
 
         let usb_plan = usb_encode_command(
             ProtocolFamily::FiioUsbHid,
@@ -1379,6 +1396,9 @@ mod tests {
             DeviceCommand::SetEqPreset { id: 160 },
         )
         .unwrap();
-        assert_eq!(usb_plan.post_sync, PostWriteSync::ReloadPeq { delay_ms: 40 });
+        assert_eq!(
+            usb_plan.post_sync,
+            PostWriteSync::ReloadPeq { delay_ms: 40 }
+        );
     }
 }

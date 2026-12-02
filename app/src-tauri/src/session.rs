@@ -182,7 +182,11 @@ impl ActiveLink {
             }
             Self::Hybrid { usb, ble } => {
                 let mut usb_draft = current.clone();
-                if usb.read_live_telemetry(&mut usb_draft, false).await.is_err() {
+                if usb
+                    .read_live_telemetry(&mut usb_draft, false)
+                    .await
+                    .is_err()
+                {
                     return PollOutcome::Disconnected;
                 }
                 let mut ble_draft = current.clone();
@@ -348,7 +352,8 @@ impl SessionDevice {
     }
 
     fn can_accept_read(&self, stamp: ReadStamp) -> bool {
-        stamp.generation == self.state.session_generation && stamp.revision >= self.committed_revision
+        stamp.generation == self.state.session_generation
+            && stamp.revision >= self.committed_revision
     }
 
     fn accept_read(&mut self, stamp: ReadStamp, mut next: DeviceState) -> bool {
@@ -603,8 +608,7 @@ impl SessionManager {
                 }
             }
             PollOutcome::BleCompanionLost => {
-                self.handle_ble_companion_lost(LinkLoss::Read(stamp))
-                    .await;
+                self.handle_ble_companion_lost(LinkLoss::Read(stamp)).await;
             }
             PollOutcome::Disconnected => {
                 self.handle_disconnect_for(LinkLoss::Read(stamp)).await;
@@ -1050,7 +1054,8 @@ impl SessionManager {
                 }
             }
         }
-        self.handle_disconnect_for(LinkLoss::UsbDetached(generation)).await;
+        self.handle_disconnect_for(LinkLoss::UsbDetached(generation))
+            .await;
     }
 
     async fn handle_disconnect_for(&self, loss: LinkLoss) -> bool {
@@ -1157,8 +1162,7 @@ impl SessionManager {
                     // If BLE side-channel failed during refresh while USB is still alive, downgrade.
                     if let ActiveLink::Hybrid { usb, .. } = &link {
                         if usb.read_full_state().await.is_ok() {
-                            self.handle_ble_companion_lost(LinkLoss::Read(stamp))
-                                .await;
+                            self.handle_ble_companion_lost(LinkLoss::Read(stamp)).await;
                             return Ok(self.get_state().await);
                         }
                     }
@@ -1694,11 +1698,8 @@ mod tests {
     }
 
     fn test_watcher() -> DeviceWatcher {
-        let (watcher, _rx) = DeviceWatcher::start_with_probe(
-            false,
-            Arc::new(NoopProbe),
-            WatcherTiming::default(),
-        );
+        let (watcher, _rx) =
+            DeviceWatcher::start_with_probe(false, Arc::new(NoopProbe), WatcherTiming::default());
         watcher
     }
 
@@ -2287,7 +2288,10 @@ mod tests {
         assert!(stale.stale);
 
         session.handle_watch_event(WatchEvent::BleAvailable).await;
-        assert_eq!(session.get_state().await.transport, Some(TransportKind::Ble));
+        assert_eq!(
+            session.get_state().await.transport,
+            Some(TransportKind::Ble)
+        );
 
         // Manual disconnect suppresses subsequent auto-switch events
         let after_disc = session.disconnect_manual().await.unwrap();
@@ -2474,7 +2478,9 @@ mod tests {
             }
         })
         .await
-        .expect("ble_listener must mark state stale without self-aborting or blocking on disconnect()");
+        .expect(
+            "ble_listener must mark state stale without self-aborting or blocking on disconnect()",
+        );
 
         assert!(!became_stale.connected);
         assert!(became_stale.stale);
@@ -2612,7 +2618,9 @@ mod tests {
             session.handle_watch_event(WatchEvent::UsbAttached),
         )
         .await
-        .expect("BT -> USB switch must not block on in-flight BLE poll or hanging BLE disconnect()");
+        .expect(
+            "BT -> USB switch must not block on in-flight BLE poll or hanging BLE disconnect()",
+        );
 
         let usb_state = session.get_state().await;
         assert!(usb_state.connected);
@@ -2752,12 +2760,27 @@ mod tests {
         {
             let ble_cmds = ble_exec.lock().unwrap();
             let usb_cmds = usb_exec.lock().unwrap();
-            assert!(ble_cmds.iter().any(|c| matches!(c, DeviceCommand::SetDacFilter { id: 3 })));
-            assert!(ble_cmds.iter().any(|c| matches!(c, DeviceCommand::SetGain { gain: GainLevel::High })));
-            assert!(ble_cmds.iter().any(|c| matches!(c, DeviceCommand::SetDacFilter { id: 2 })));
-            assert!(usb_cmds.iter().any(|c| matches!(c, DeviceCommand::SetEqPreset { id: 160 })));
-            assert!(usb_cmds.iter().any(|c| matches!(c, DeviceCommand::SaveUsbPeq)));
-            assert!(usb_cmds.iter().any(|c| matches!(c, DeviceCommand::ApplyPeqBands { .. })));
+            assert!(ble_cmds
+                .iter()
+                .any(|c| matches!(c, DeviceCommand::SetDacFilter { id: 3 })));
+            assert!(ble_cmds.iter().any(|c| matches!(
+                c,
+                DeviceCommand::SetGain {
+                    gain: GainLevel::High
+                }
+            )));
+            assert!(ble_cmds
+                .iter()
+                .any(|c| matches!(c, DeviceCommand::SetDacFilter { id: 2 })));
+            assert!(usb_cmds
+                .iter()
+                .any(|c| matches!(c, DeviceCommand::SetEqPreset { id: 160 })));
+            assert!(usb_cmds
+                .iter()
+                .any(|c| matches!(c, DeviceCommand::SaveUsbPeq)));
+            assert!(usb_cmds
+                .iter()
+                .any(|c| matches!(c, DeviceCommand::ApplyPeqBands { .. })));
         }
 
         // 4. BLE companion drops -> gracefully downgrades to USB-only (stays connected, NOT stale)

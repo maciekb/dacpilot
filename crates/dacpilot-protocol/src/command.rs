@@ -65,38 +65,92 @@ impl DangerAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceCommand {
-    SetVolume { value: u8 },
-    SetVolumeLimit { limit: u8 },
-    SetCallVolume { value: u8 },
-    SetTipVolume { value: u8 },
-    SetChannelBalance { db: i8 },
-    SetVolumeSteps { steps: VolumeSteps },
-    SetGain { gain: GainLevel },
-    SetDacFilter { id: u8 },
-    SetDistortionComp { h2: u8, h3: u8 },
-    SetEqEnabled { enabled: bool },
-    SetEqPreset { id: u8 },
-    SetPeqBand { band: PeqBand },
-    SetMasterGain { gain_db: f32 },
+    SetVolume {
+        value: u8,
+    },
+    SetVolumeLimit {
+        limit: u8,
+    },
+    SetCallVolume {
+        value: u8,
+    },
+    SetTipVolume {
+        value: u8,
+    },
+    SetChannelBalance {
+        db: i8,
+    },
+    SetVolumeSteps {
+        steps: VolumeSteps,
+    },
+    SetGain {
+        gain: GainLevel,
+    },
+    SetDacFilter {
+        id: u8,
+    },
+    SetDistortionComp {
+        h2: u8,
+        h3: u8,
+    },
+    SetEqEnabled {
+        enabled: bool,
+    },
+    SetEqPreset {
+        id: u8,
+    },
+    SetPeqBand {
+        band: PeqBand,
+    },
+    SetMasterGain {
+        gain_db: f32,
+    },
     ApplyPeqBands {
         master_gain_db: f32,
         bands: Vec<PeqBand>,
     },
     ResetEq,
     SaveUsbPeq,
-    SetBrightness { level: u8 },
-    SetScreenTimeout { seconds: u8 },
-    SetWakeScreenPowerOnly { power_only: bool },
-    SetScreenRotation { rotation: ScreenRotation },
-    SetChargeProtection { enabled: bool },
-    SetCarMode { enabled: bool },
-    SetUacMode { mode: UacMode },
-    SetBtMultipoint { enabled: bool },
-    SetBtCodecsMask { mask: u8 },
-    SetIdlePowerOff { minutes: u8 },
-    SetLockscreenButtons { enabled: bool },
-    SetButtonMapping { slot: ButtonSlot, action: u8 },
-    SetDeviceName { name: String },
+    SetBrightness {
+        level: u8,
+    },
+    SetScreenTimeout {
+        seconds: u8,
+    },
+    SetWakeScreenPowerOnly {
+        power_only: bool,
+    },
+    SetScreenRotation {
+        rotation: ScreenRotation,
+    },
+    SetChargeProtection {
+        enabled: bool,
+    },
+    SetCarMode {
+        enabled: bool,
+    },
+    SetUacMode {
+        mode: UacMode,
+    },
+    SetBtMultipoint {
+        enabled: bool,
+    },
+    SetBtCodecsMask {
+        mask: u8,
+    },
+    SetIdlePowerOff {
+        minutes: u8,
+    },
+    SetLockscreenButtons {
+        enabled: bool,
+    },
+    SetButtonMapping {
+        slot: ButtonSlot,
+        action: u8,
+    },
+    SetDeviceName {
+        name: String,
+    },
 }
 
 fn normalize_master_gain(gain_db: f32) -> f32 {
@@ -445,31 +499,45 @@ mod tests {
             DeviceCommand::SetVolume { value: 120 }
         );
         assert_eq!(
-            DeviceCommand::SetVolumeLimit { limit: 5 }.normalize().unwrap(),
+            DeviceCommand::SetVolumeLimit { limit: 5 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetVolumeLimit { limit: 20 }
         );
         assert_eq!(
-            DeviceCommand::SetChannelBalance { db: -30 }.normalize().unwrap(),
+            DeviceCommand::SetChannelBalance { db: -30 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetChannelBalance { db: -12 }
         );
         assert_eq!(
-            DeviceCommand::SetDistortionComp { h2: 9, h3: 7 }.normalize().unwrap(),
+            DeviceCommand::SetDistortionComp { h2: 9, h3: 7 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetDistortionComp { h2: 5, h3: 5 }
         );
         assert_eq!(
-            DeviceCommand::SetBrightness { level: 0 }.normalize().unwrap(),
+            DeviceCommand::SetBrightness { level: 0 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetBrightness { level: 1 }
         );
         assert_eq!(
-            DeviceCommand::SetScreenTimeout { seconds: 17 }.normalize().unwrap(),
+            DeviceCommand::SetScreenTimeout { seconds: 17 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetScreenTimeout { seconds: 15 }
         );
         assert_eq!(
-            DeviceCommand::SetIdlePowerOff { minutes: 90 }.normalize().unwrap(),
+            DeviceCommand::SetIdlePowerOff { minutes: 90 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetIdlePowerOff { minutes: 30 }
         );
         assert_eq!(
-            DeviceCommand::SetMasterGain { gain_db: -30.0 }.normalize().unwrap(),
+            DeviceCommand::SetMasterGain { gain_db: -30.0 }
+                .normalize()
+                .unwrap(),
             DeviceCommand::SetMasterGain { gain_db: -24.0 }
         );
         assert_eq!(
@@ -499,10 +567,7 @@ mod tests {
             }
         );
         assert_eq!(
-            DeviceCommand::SetDeviceName {
-                name: "   ".into()
-            }
-            .normalize(),
+            DeviceCommand::SetDeviceName { name: "   ".into() }.normalize(),
             Err(CommandError::EmptyDeviceName)
         );
         assert_eq!(
@@ -536,7 +601,10 @@ mod tests {
         // BT transmitter (BT11) rejects gain/dac_filter/display, accepts BT codec mask & volume
         let bt11 = DriverRegistry::global().by_id("fiio-bt11").unwrap();
         let bt11_caps = bt11.capabilities(TransportKind::Ble);
-        assert!(!DeviceCommand::SetGain { gain: GainLevel::High }.is_supported_by(&bt11_caps));
+        assert!(!DeviceCommand::SetGain {
+            gain: GainLevel::High
+        }
+        .is_supported_by(&bt11_caps));
         assert!(!DeviceCommand::SetDacFilter { id: 0 }.is_supported_by(&bt11_caps));
         assert!(DeviceCommand::SetBtCodecsMask { mask: 0x0f }.is_supported_by(&bt11_caps));
     }
@@ -557,7 +625,10 @@ mod tests {
         let danger = DangerAction::FactoryReset;
         let djson = serde_json::to_string(&danger).unwrap();
         assert_eq!(djson, r#""factory_reset""#);
-        assert_eq!(serde_json::from_str::<DangerAction>(&djson).unwrap(), danger);
+        assert_eq!(
+            serde_json::from_str::<DangerAction>(&djson).unwrap(),
+            danger
+        );
         assert!(danger.disconnects_device());
         assert!(!DangerAction::ClearPairing.disconnects_device());
     }

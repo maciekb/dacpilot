@@ -42,8 +42,8 @@ pub fn inspect_dfu_image(data: &[u8]) -> Result<DfuReport, DfuInspectError> {
         return Err(DfuInspectError::TooSmall(data.len()));
     }
 
-    let header_offset = find_subslice(data, DFU_HEADER_MAGIC)
-        .ok_or(DfuInspectError::MissingHeaderMagic)?;
+    let header_offset =
+        find_subslice(data, DFU_HEADER_MAGIC).ok_or(DfuInspectError::MissingHeaderMagic)?;
 
     let sha256_hex = sha256_hex(data);
     let header_id = parse_header_id(&data[header_offset..]);
@@ -104,12 +104,8 @@ fn parse_partitions(data: &[u8]) -> Vec<DfuPartition> {
         };
         let off = cursor + rel;
         if off + 16 <= data.len() {
-            let len = u32::from_be_bytes([
-                data[off + 8],
-                data[off + 9],
-                data[off + 10],
-                data[off + 11],
-            ]);
+            let len =
+                u32::from_be_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]);
             let part_type = u16::from_be_bytes([data[off + 12], data[off + 13]]);
             let index = out.len();
             out.push(DfuPartition {

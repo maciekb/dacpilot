@@ -39,7 +39,12 @@ pub fn anonymize_trace_entry(entry: &TraceEntry) -> TraceEntry {
         || lower_hex.starts_with("00 1d cd 18 01 01");
 
     if is_device_name_frame {
-        let prefix: String = out.hex.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
+        let prefix: String = out
+            .hex
+            .split_whitespace()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join(" ");
         out.hex = format!("{prefix} <REDACTED_DEVICE_NAME>");
     }
     out

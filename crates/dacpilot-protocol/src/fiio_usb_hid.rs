@@ -76,7 +76,10 @@ pub fn encode_set_band(band: &PeqBand) -> [u8; BTR17_HID_REPORT_LEN] {
 
 pub fn encode_set_master_gain(gain_db: f32) -> [u8; BTR17_HID_REPORT_LEN] {
     let raw = (gain_db.clamp(-24.0, 12.0) * 10.0).round() as i16;
-    encode_set(hid_cmd::MASTER_GAIN, &[((raw >> 8) & 0xFF) as u8, (raw & 0xFF) as u8])
+    encode_set(
+        hid_cmd::MASTER_GAIN,
+        &[((raw >> 8) & 0xFF) as u8, (raw & 0xFF) as u8],
+    )
 }
 
 pub fn encode_set_eq_preset(preset_id: u8) -> [u8; BTR17_HID_REPORT_LEN] {
@@ -158,7 +161,10 @@ mod tests {
     #[test]
     fn usb_hid_frame_encoding_and_decoding() {
         let get_cnt = encode_get(hid_cmd::BAND_COUNT, &[]);
-        assert_eq!(&get_cnt[..9], &[0x07, 0xBB, 0x0B, 0x00, 0x00, 24, 0, 0, 0xEE]);
+        assert_eq!(
+            &get_cnt[..9],
+            &[0x07, 0xBB, 0x0B, 0x00, 0x00, 24, 0, 0, 0xEE]
+        );
 
         // Live BTR17 USB capture: 07 bb 0b 00 00 18 01 0a 00 ee
         assert_eq!(

@@ -218,9 +218,7 @@ pub fn decode_screen_timeout_sec(raw: u8) -> u8 {
 
 /// Encode screen timeout seconds (`5..=30s`) into BTR17 wire index (`0..=5`) for `0x150601`.
 pub fn encode_screen_timeout_sec(seconds: u8) -> u8 {
-    ((seconds.clamp(5, 30) + 2) / 5)
-        .saturating_sub(1)
-        .min(5)
+    ((seconds.clamp(5, 30) + 2) / 5).saturating_sub(1).min(5)
 }
 
 /// Decode a single 9-byte BTR17 BLE PEQ band frame (`0x030D01`):
@@ -417,7 +415,9 @@ pub fn decode_field(frame: &FiioGaiaFrame) -> Result<DecodedField, GaiaError> {
         }
         cmd::GET_ACTIVE_CODEC => {
             need(1)?;
-            Ok(DecodedField::ActiveCodec(BluetoothCodec::from_btr17_byte(p[0])))
+            Ok(DecodedField::ActiveCodec(BluetoothCodec::from_btr17_byte(
+                p[0],
+            )))
         }
         cmd::GET_VOLUME => {
             need(1)?;
@@ -478,7 +478,9 @@ pub fn decode_field(frame: &FiioGaiaFrame) -> Result<DecodedField, GaiaError> {
         }
         cmd::GET_SCREEN_TIMEOUT => {
             need(1)?;
-            Ok(DecodedField::ScreenTimeoutSec(decode_screen_timeout_sec(p[0])))
+            Ok(DecodedField::ScreenTimeoutSec(decode_screen_timeout_sec(
+                p[0],
+            )))
         }
         cmd::GET_WAKE_SCREEN => {
             need(1)?;
@@ -563,10 +565,22 @@ mod tests {
 
     #[test]
     fn encode_matches_live_btr17_requests() {
-        assert_eq!(encode_ble_request(cmd::GET_VERSION, &[]), vec![0x00, 0x1d, 0xcc, 0x00, 0x02, 0x01]);
-        assert_eq!(encode_ble_request(cmd::GET_BATTERY, &[]), vec![0x00, 0x1d, 0xcc, 0x00, 0x03, 0x01]);
-        assert_eq!(encode_ble_request(cmd::GET_ACTIVE_CODEC, &[]), vec![0x00, 0x1d, 0xcc, 0x08, 0x02, 0x01]);
-        assert_eq!(encode_ble_request(cmd::SET_GAIN, &[1]), vec![0x00, 0x1d, 0xcc, 0x13, 0x10, 0x01, 0x01]);
+        assert_eq!(
+            encode_ble_request(cmd::GET_VERSION, &[]),
+            vec![0x00, 0x1d, 0xcc, 0x00, 0x02, 0x01]
+        );
+        assert_eq!(
+            encode_ble_request(cmd::GET_BATTERY, &[]),
+            vec![0x00, 0x1d, 0xcc, 0x00, 0x03, 0x01]
+        );
+        assert_eq!(
+            encode_ble_request(cmd::GET_ACTIVE_CODEC, &[]),
+            vec![0x00, 0x1d, 0xcc, 0x08, 0x02, 0x01]
+        );
+        assert_eq!(
+            encode_ble_request(cmd::SET_GAIN, &[1]),
+            vec![0x00, 0x1d, 0xcc, 0x13, 0x10, 0x01, 0x01]
+        );
         assert_eq!(
             encode_spp_request(cmd::GET_VERSION, &[]),
             vec![0xff, 0x03, 0x00, 0x02, 0x00, 0x1d, 0xcc, 0x00, 0x02, 0x01]
@@ -576,19 +590,31 @@ mod tests {
     #[test]
     fn decode_live_btr17_test_vectors() {
         let ver = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x00, 0x02, 0x01, 0x01, 0x1c]).unwrap();
-        assert_eq!(decode_field(&ver).unwrap(), DecodedField::FirmwareVersion("1.28".into()));
+        assert_eq!(
+            decode_field(&ver).unwrap(),
+            DecodedField::FirmwareVersion("1.28".into())
+        );
 
         let bat = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x00, 0x03, 0x01, 0x50]).unwrap();
-        assert_eq!(decode_field(&bat).unwrap(), DecodedField::BatteryPercent(80));
+        assert_eq!(
+            decode_field(&bat).unwrap(),
+            DecodedField::BatteryPercent(80)
+        );
 
         let codec = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x08, 0x02, 0x01, 0x02]).unwrap();
-        assert_eq!(decode_field(&codec).unwrap(), DecodedField::ActiveCodec(BluetoothCodec::Aac));
+        assert_eq!(
+            decode_field(&codec).unwrap(),
+            DecodedField::ActiveCodec(BluetoothCodec::Aac)
+        );
 
         let vol = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x02, 0x01, 0x01, 0x4d]).unwrap();
         assert_eq!(decode_field(&vol).unwrap(), DecodedField::Volume(77));
 
         let gain = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x03, 0x10, 0x01, 0x00]).unwrap();
-        assert_eq!(decode_field(&gain).unwrap(), DecodedField::Gain(GainLevel::Low));
+        assert_eq!(
+            decode_field(&gain).unwrap(),
+            DecodedField::Gain(GainLevel::Low)
+        );
 
         let flt = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x04, 0x01, 0x01, 0x00]).unwrap();
         assert_eq!(decode_field(&flt).unwrap(), DecodedField::DacFilter(0));
@@ -603,9 +629,15 @@ mod tests {
 
         // Live BTR17 capture: screen timeout 5s..=30s is 0-indexed (0..=5 in 5s steps)
         let timeout_min = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x05, 0x06, 0x01, 0x00]).unwrap();
-        assert_eq!(decode_field(&timeout_min).unwrap(), DecodedField::ScreenTimeoutSec(5));
+        assert_eq!(
+            decode_field(&timeout_min).unwrap(),
+            DecodedField::ScreenTimeoutSec(5)
+        );
         let timeout_max = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x05, 0x06, 0x01, 0x05]).unwrap();
-        assert_eq!(decode_field(&timeout_max).unwrap(), DecodedField::ScreenTimeoutSec(30));
+        assert_eq!(
+            decode_field(&timeout_max).unwrap(),
+            DecodedField::ScreenTimeoutSec(30)
+        );
         assert_eq!(encode_screen_timeout_sec(5), 0);
         assert_eq!(encode_screen_timeout_sec(15), 2);
         assert_eq!(encode_screen_timeout_sec(30), 5);
@@ -647,11 +679,20 @@ mod tests {
 
         // Live BTR17 capture: channel balance, distortion comp, master gain, supported codecs
         let bal = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x02, 0x06, 0x01, 0x00, 0x00]).unwrap();
-        assert_eq!(decode_field(&bal).unwrap(), DecodedField::ChannelBalanceDb(0));
+        assert_eq!(
+            decode_field(&bal).unwrap(),
+            DecodedField::ChannelBalanceDb(0)
+        );
         assert_eq!(encode_channel_balance(-4), [0, 4]);
         assert_eq!(encode_channel_balance(3), [1, 3]);
-        assert_eq!(decode_channel_balance(&encode_channel_balance(-4)).unwrap(), -4);
-        assert_eq!(decode_channel_balance(&encode_channel_balance(3)).unwrap(), 3);
+        assert_eq!(
+            decode_channel_balance(&encode_channel_balance(-4)).unwrap(),
+            -4
+        );
+        assert_eq!(
+            decode_channel_balance(&encode_channel_balance(3)).unwrap(),
+            3
+        );
 
         let dist =
             decode_ble_response(&[0x00, 0x1d, 0xcd, 0x04, 0x03, 0x01, 0x00, 0x00, 0x00]).unwrap();
@@ -663,7 +704,10 @@ mod tests {
         assert_eq!(encode_distortion_comp(0, 0), [0, 0, 0]);
 
         let mg = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x03, 0x0e, 0x01, 0x00, 0x00]).unwrap();
-        assert_eq!(decode_field(&mg).unwrap(), DecodedField::EqMasterGainDb(0.0));
+        assert_eq!(
+            decode_field(&mg).unwrap(),
+            DecodedField::EqMasterGainDb(0.0)
+        );
         assert_eq!(encode_master_gain_db(-3.5), (-35i16).to_be_bytes());
 
         let sup = decode_ble_response(&[0x00, 0x1d, 0xcd, 0x08, 0x04, 0x01, 0x2f]).unwrap();

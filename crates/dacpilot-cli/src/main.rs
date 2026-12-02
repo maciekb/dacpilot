@@ -9,7 +9,10 @@ use dacpilot_protocol::{
 use dacpilot_transport::{ActiveTransport, BleBtr17Transport, UsbBtr17Transport};
 
 #[derive(Parser)]
-#[command(name = "dacpilot", about = "Cross-platform FiiO BTR17 monitor & controller CLI")]
+#[command(
+    name = "dacpilot",
+    about = "Cross-platform FiiO BTR17 monitor & controller CLI"
+)]
 struct Cli {
     /// Transport selection (auto prefers USB HID when connected, otherwise BLE)
     #[arg(long, default_value = "auto")]
@@ -159,8 +162,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(p), _, _) => format!("{p:?}"),
                     _ => "—".into(),
                 };
-                let tag = if d.verified_on_hardware { " [verified]" } else { "" };
-                println!("  {:16} {:16} | BLE: {:15} | USB: {usb}{tag}", d.id, d.model, ble);
+                let tag = if d.verified_on_hardware {
+                    " [verified]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {:16} {:16} | BLE: {:15} | USB: {usb}{tag}",
+                    d.id, d.model, ble
+                );
             }
         }
         return Ok(());
@@ -174,7 +184,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             println!("=== DFU Firmware Report (Read-Only) ===");
             println!("  File:         {}", path.display());
-            println!("  Magic:        {} (offset 0x{:x})", report.magic, report.header_offset);
+            println!(
+                "  Magic:        {} (offset 0x{:x})",
+                report.magic, report.header_offset
+            );
             println!("  Size:         {} bytes", report.file_size);
             println!("  SHA-256:      {}", report.sha256_hex);
             if let Some(id) = &report.header_id {
@@ -290,7 +303,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some(eq) = st.eq_enabled {
                     let preset = st.eq_preset_label().unwrap_or("?");
-                    println!("  EQ:                {} (preset: {preset})", if eq { "ON" } else { "OFF" });
+                    println!(
+                        "  EQ:                {} (preset: {preset})",
+                        if eq { "ON" } else { "OFF" }
+                    );
                 }
                 if let Some(b) = st.brightness {
                     println!("  Brightness:        {b} / 5");
@@ -331,7 +347,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Volume { value } => {
-            transport.execute(&DeviceCommand::SetVolume { value }).await?;
+            transport
+                .execute(&DeviceCommand::SetVolume { value })
+                .await?;
             println!("Volume set to {value}");
         }
         Commands::Gain { level } => {
@@ -344,7 +362,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Gain set to {gain:?}");
         }
         Commands::Filter { id } => {
-            transport.execute(&DeviceCommand::SetDacFilter { id }).await?;
+            transport
+                .execute(&DeviceCommand::SetDacFilter { id })
+                .await?;
             println!("DAC filter set to {id}");
         }
         Commands::Brightness { level } => {
@@ -361,7 +381,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("EQ set to {}", if enabled { "ON" } else { "OFF" });
         }
         Commands::EqPreset { id } => {
-            transport.execute(&DeviceCommand::SetEqPreset { id }).await?;
+            transport
+                .execute(&DeviceCommand::SetEqPreset { id })
+                .await?;
             println!("EQ preset set to {id}");
         }
         Commands::ChargeProtection { state } => {
@@ -369,14 +391,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             transport
                 .execute(&DeviceCommand::SetChargeProtection { enabled })
                 .await?;
-            println!("Charge protection set to {}", if enabled { "ON" } else { "OFF" });
+            println!(
+                "Charge protection set to {}",
+                if enabled { "ON" } else { "OFF" }
+            );
         }
         Commands::Multipoint { state } => {
             let enabled = parse_bool(&state)?;
             transport
                 .execute(&DeviceCommand::SetBtMultipoint { enabled })
                 .await?;
-            println!("BT Multipoint set to {}", if enabled { "ON" } else { "OFF" });
+            println!(
+                "BT Multipoint set to {}",
+                if enabled { "ON" } else { "OFF" }
+            );
         }
         Commands::Uac { mode } => {
             let mode = match mode {
@@ -384,7 +412,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 2 => UacMode::Uac2,
                 _ => return Err("expected 1 or 2".into()),
             };
-            transport.execute(&DeviceCommand::SetUacMode { mode }).await?;
+            transport
+                .execute(&DeviceCommand::SetUacMode { mode })
+                .await?;
             println!("UAC mode set to {mode:?}");
         }
         Commands::Rotation { degrees } => {
@@ -442,7 +472,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|b| format!("{b:02x}"))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        println!("{label:28} (0x{id:06x}) -> len={:2} | {hex}", frame.payload.len());
+                        println!(
+                            "{label:28} (0x{id:06x}) -> len={:2} | {hex}",
+                            frame.payload.len()
+                        );
                     }
                     Err(e) => {
                         println!("{label:28} (0x{id:06x}) -> ERR: {e}");

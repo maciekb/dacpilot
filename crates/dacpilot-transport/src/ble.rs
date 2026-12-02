@@ -186,8 +186,7 @@ impl BleBtr17Transport {
         if let Ok(peripherals) = adapter.peripherals().await {
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
-                    if match_ble_driver(&props).is_some()
-                        && p.is_connected().await.unwrap_or(false)
+                    if match_ble_driver(&props).is_some() && p.is_connected().await.unwrap_or(false)
                     {
                         return Ok(true);
                     }
@@ -477,7 +476,9 @@ impl BleBtr17Transport {
             .iter()
             .find(|c| c.uuid == cmd_uuid)
             .cloned()
-            .ok_or_else(|| TransportError::Ble("GAIA Command characteristic 1101 missing".into()))?;
+            .ok_or_else(|| {
+                TransportError::Ble("GAIA Command characteristic 1101 missing".into())
+            })?;
         let rsp_char = chars
             .iter()
             .find(|c| c.uuid == rsp_uuid)
@@ -1095,7 +1096,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(tx_log2.lock().unwrap()[0], vec![0x00, 0x1d, 0xcc, 0x15, 0x01]);
+        assert_eq!(
+            tx_log2.lock().unwrap()[0],
+            vec![0x00, 0x1d, 0xcc, 0x15, 0x01]
+        );
 
         // Legacy GAIA ACK error surfaces cleanly
         let btr5 = DriverRegistry::global().by_id("fiio-btr5").unwrap();

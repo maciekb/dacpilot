@@ -76,7 +76,10 @@ pub fn default_flat_bands_for_count(count: u8) -> Vec<PeqBand> {
 /// - `Filter 1: ON PK Fc 105 Hz Gain 3.2 dB Q 0.70`
 /// - `Filter 2: ON LSC Fc 85 Hz Gain 2.5 dB Q 0.71` (`LS` / `LSC` / `LowShelf`, `HS` / `HSC` / `HighShelf`)
 /// - `Filter N: OFF ...` (ignored)
-pub fn parse_autoeq_txt(text: &str, name: impl Into<String>) -> Result<PeqProfileData, PeqParseError> {
+pub fn parse_autoeq_txt(
+    text: &str,
+    name: impl Into<String>,
+) -> Result<PeqProfileData, PeqParseError> {
     let mut preamp_db: f32 = 0.0;
     let mut parsed_bands: Vec<PeqBand> = Vec::new();
 
@@ -238,7 +241,10 @@ struct FlexibleJsonProfile {
 }
 
 /// Parse a `fiiocontrol-oss` or DacPilot JSON PEQ profile.
-pub fn parse_peq_json(json: &str, fallback_name: impl Into<String>) -> Result<PeqProfileData, PeqParseError> {
+pub fn parse_peq_json(
+    json: &str,
+    fallback_name: impl Into<String>,
+) -> Result<PeqProfileData, PeqParseError> {
     let raw: FlexibleJsonProfile =
         serde_json::from_str(json).map_err(|e| PeqParseError::InvalidJson(e.to_string()))?;
     if raw.bands.is_empty() {

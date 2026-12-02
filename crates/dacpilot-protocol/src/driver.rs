@@ -155,10 +155,7 @@ impl DeviceCapabilities {
     pub fn benefits_from_ble_companion(&self) -> bool {
         self.supports_ble
             && self.supports_usb_hid
-            && (!self.has_volume
-                || !self.has_dac_filter
-                || !self.has_display
-                || !self.has_battery)
+            && (!self.has_volume || !self.has_dac_filter || !self.has_display || !self.has_battery)
     }
 
     /// Merge capabilities for a concurrent `USB + BLE` hybrid session:
@@ -396,12 +393,7 @@ impl BleMatchRule {
         services: &[&str],
     ) -> bool {
         if let (Some(cid), Some(code)) = (self.company_id, self.broadcast_code) {
-            if manufacturer_data
-                .get(&cid)
-                .and_then(|v| v.first())
-                .copied()
-                == Some(code)
-            {
+            if manufacturer_data.get(&cid).and_then(|v| v.first()).copied() == Some(code) {
                 return true;
             }
         }
@@ -416,8 +408,7 @@ impl BleMatchRule {
             }
         }
         if let Some(svc) = self.service_uuid {
-            if self.name_patterns.is_empty()
-                && services.iter().any(|s| s.eq_ignore_ascii_case(svc))
+            if self.name_patterns.is_empty() && services.iter().any(|s| s.eq_ignore_ascii_case(svc))
             {
                 return true;
             }
@@ -454,26 +445,59 @@ pub struct ButtonMappingCatalog {
 }
 
 pub const BTR17_PREV_SINGLE_OPTS: &[ButtonOption] = &[
-    ButtonOption { id: 0, label: "Volume +" },
-    ButtonOption { id: 1, label: "Previous Track" },
-    ButtonOption { id: 3, label: "Switch EQ" },
+    ButtonOption {
+        id: 0,
+        label: "Volume +",
+    },
+    ButtonOption {
+        id: 1,
+        label: "Previous Track",
+    },
+    ButtonOption {
+        id: 3,
+        label: "Switch EQ",
+    },
 ];
 
 pub const BTR17_PREV_DOUBLE_OPTS: &[ButtonOption] = &[
-    ButtonOption { id: 0, label: "Volume +" },
-    ButtonOption { id: 1, label: "Previous Track" },
-    ButtonOption { id: 2, label: "Switch EQ" },
+    ButtonOption {
+        id: 0,
+        label: "Volume +",
+    },
+    ButtonOption {
+        id: 1,
+        label: "Previous Track",
+    },
+    ButtonOption {
+        id: 2,
+        label: "Switch EQ",
+    },
 ];
 
 pub const BTR17_NEXT_OPTS: &[ButtonOption] = &[
-    ButtonOption { id: 0, label: "Volume −" },
-    ButtonOption { id: 1, label: "Next Track" },
-    ButtonOption { id: 2, label: "Switch EQ" },
+    ButtonOption {
+        id: 0,
+        label: "Volume −",
+    },
+    ButtonOption {
+        id: 1,
+        label: "Next Track",
+    },
+    ButtonOption {
+        id: 2,
+        label: "Switch EQ",
+    },
 ];
 
 pub const BTR17_WHEEL_DOUBLE_OPTS: &[ButtonOption] = &[
-    ButtonOption { id: 0, label: "Default" },
-    ButtonOption { id: 1, label: "Next Track" },
+    ButtonOption {
+        id: 0,
+        label: "Default",
+    },
+    ButtonOption {
+        id: 1,
+        label: "Next Track",
+    },
 ];
 
 pub const BTR17_BUTTON_OPTIONS: ButtonMappingCatalog = ButtonMappingCatalog {
@@ -564,10 +588,20 @@ enum CapsPreset {
     GaiaV34Portable,
     GaiaV34Tws,
     GaiaV34Transmitter,
-    GaiaV31Portable { has_display: bool, has_battery: bool },
-    UsbDongleFull { peq_bands: u8, has_display: bool },
-    UsbDongleCompact { peq_bands: u8 },
-    LegacyGaia { has_battery: bool },
+    GaiaV31Portable {
+        has_display: bool,
+        has_battery: bool,
+    },
+    UsbDongleFull {
+        peq_bands: u8,
+        has_display: bool,
+    },
+    UsbDongleCompact {
+        peq_bands: u8,
+    },
+    LegacyGaia {
+        has_battery: bool,
+    },
     Qudelix5k,
 }
 
@@ -1225,8 +1259,19 @@ mod tests {
 
         // BLE matching across other families
         let empty = HashMap::new();
-        assert_eq!(reg.match_ble(Some("FIIO BTR15"), &empty, &[]).unwrap().id(), "fiio-btr15");
-        assert_eq!(reg.match_ble(Some("FIIO K9 Pro"), &empty, &[]).unwrap().id(), "fiio-k9");
-        assert_eq!(reg.match_ble(Some("Qudelix-5K"), &empty, &[]).unwrap().id(), "qudelix-5k");
+        assert_eq!(
+            reg.match_ble(Some("FIIO BTR15"), &empty, &[]).unwrap().id(),
+            "fiio-btr15"
+        );
+        assert_eq!(
+            reg.match_ble(Some("FIIO K9 Pro"), &empty, &[])
+                .unwrap()
+                .id(),
+            "fiio-k9"
+        );
+        assert_eq!(
+            reg.match_ble(Some("Qudelix-5K"), &empty, &[]).unwrap().id(),
+            "qudelix-5k"
+        );
     }
 }

@@ -113,7 +113,11 @@ return outText
 "#;
 
     pub fn query() -> Option<NowPlayingInfo> {
-        let output = Command::new("osascript").arg("-e").arg(SCRIPT).output().ok()?;
+        let output = Command::new("osascript")
+            .arg("-e")
+            .arg(SCRIPT)
+            .output()
+            .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -184,9 +188,10 @@ mod tests {
 
     #[test]
     fn parses_now_playing_lines_across_os_formats() {
-        let playing =
-            parse_now_playing_line("playing||Spotify||Daft Punk||Random Access Memories||Giorgio by Moroder")
-                .unwrap();
+        let playing = parse_now_playing_line(
+            "playing||Spotify||Daft Punk||Random Access Memories||Giorgio by Moroder",
+        )
+        .unwrap();
         assert!(playing.playing);
         assert_eq!(playing.app.as_deref(), Some("Spotify"));
         assert_eq!(playing.artist.as_deref(), Some("Daft Punk"));
