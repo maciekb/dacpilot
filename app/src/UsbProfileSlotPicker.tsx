@@ -1,3 +1,4 @@
+import { isBtr17UserSlot } from "./btr17UserSlot";
 import { useEffect, useRef, useState } from "react";
 
 import type { DeviceCatalog, HeadphoneProfile } from "./types";
@@ -15,7 +16,7 @@ interface Props {
 
 export function UsbProfileSlotPicker({ unitName, automatic, profile, profiles, presets, assignments, onCancel, onApply }: Props) {
   const assigned = assignments[profile.id];
-  const slots = presets.filter((preset) => preset.custom && preset.id >= 160 && preset.id <= 169
+  const slots = presets.filter((preset) => preset.custom && isBtr17UserSlot(preset.id)
     && (assigned === undefined || preset.id === assigned));
   const owners = new Map(Object.entries(assignments).map(([id, slot]) => [slot, id]));
   const [selected, setSelected] = useState<number | null>(null);

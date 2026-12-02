@@ -164,7 +164,7 @@ export interface BleCompanion {
   verified: boolean;
   write_confirmed: boolean;
   prompt: { token: number; action: string } | null;
-  partial_profile: (Pick<HeadphoneProfile, "id" | "name" | "gain" | "dac_filter"> & { slot: number | null }) | null;
+  partial_profile: (Pick<HeadphoneProfile, "id" | "name" | "gain" | "dac_filter"> & { slot: number | null; error?: string }) | null;
 }
 
 export interface UsbUnitSession {

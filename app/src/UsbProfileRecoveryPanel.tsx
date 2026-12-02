@@ -1,3 +1,4 @@
+import { btr17UserSlotLabel } from "./btr17UserSlot";
 import type { DeviceCatalog, InterruptedUsbProfile, UsbCurveReadback } from "./types";
 
 interface Props {
@@ -20,7 +21,7 @@ export function UsbProfileRecoveryPanel({
   return (
     <section className="card" aria-label="Interrupted USB profile">
       <h2>{interrupted.name} application interrupted</h2>
-      <p>Some settings may have reached {unitName} while applying the profile to USER{interrupted.slot - 159}.</p>
+      <p>Some settings may have reached {unitName} while applying the profile to {btr17UserSlotLabel(interrupted.slot, presets)}.</p>
       {readback ? (
         <>
           <p role="status">{complete ? "Read back all 10 bands from the device."
@@ -43,7 +44,7 @@ export function UsbProfileRecoveryPanel({
       <div className="actions">
         {onRead && <button className="btn btn-sm" disabled={disabled} onClick={onRead}>Read device curve</button>}
         {onReapply && <button className="btn btn-sm" disabled={disabled} onClick={onReapply}>
-          Reapply {interrupted.name}{assignedSlot === undefined ? "" : ` to USER${assignedSlot - 159}`}
+          Reapply {interrupted.name}{assignedSlot === undefined ? "" : ` to ${btr17UserSlotLabel(assignedSlot, presets)}`}
         </button>}
       </div>
     </section>

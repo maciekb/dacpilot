@@ -429,7 +429,7 @@ describe("App over DacClient seam", () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
-  it.each(["applied", "skipped", "unchanged", "failed"])("keeps the correct USER1 draft when identification is %s", async (outcome) => {
+  it.each(["applied", "partial", "skipped", "unchanged", "failed"])("keeps the correct USER1 draft when identification is %s", async (outcome) => {
     const bands = makeTestCatalog().default_flat_bands;
     const client = new FakeDacClient({
       ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17", transport: "usb_hid",
@@ -441,10 +441,13 @@ describe("App over DacClient seam", () => {
     client.settings = { ...client.settings, named_usb_units: [{ id: "local:1", name: "Home BTR17" }],
       usb_profile_slots: { "local:1": { ie: 160 } }, automatic_usb_profiles: { "local:1": "ie" } };
     client.profiles = [{ id: "ie", name: "IE 600", master_gain_db: -2, bands, gain: null, dac_filter: null }];
+    const verified = outcome === "applied" || outcome === "partial";
     client.chooseUsbUnit.mockImplementation(async () => {
       if (outcome === "failed") throw Error("USB read failed");
-      return { ...client.state, master_gain_db: outcome === "applied" ? -2 : 0,
-        usb_unit: { connection: 1, id: "local:1", deferred: false, profile_revision: outcome === "applied" ? 4 : 3,
+      return { ...client.state, master_gain_db: verified ? -2 : 0,
+        ble_companion: outcome === "partial" ? { candidates: [], selected: null, verified: true, write_confirmed: false,
+          prompt: null, partial_profile: { slot: 160, id: "ie", name: "IE 600", gain: null, dac_filter: 3, error: "Filter write failed" } } : undefined,
+        usb_unit: { connection: 1, id: "local:1", deferred: false, profile_revision: verified ? 4 : 3,
           automatic_notice: outcome === "skipped" ? "Skipped" : undefined } };
     });
     render(<App client={client} />);
@@ -454,10 +457,11 @@ describe("App over DacClient seam", () => {
     fireEvent.click(screen.getByRole("button", { name: "Choose BTR17 unit" }));
     fireEvent.click(screen.getByRole("button", { name: "Use Home BTR17 and apply IE 600" }));
     await screen.findByText(outcome === "failed" ? /USB read failed/ : "Connected unit: Home BTR17");
-    expect(preamp.value).toBe(outcome === "applied" ? "-2" : "-4");
+    expect(preamp.value).toBe(verified ? "-2" : "-4");
+    if (outcome === "partial") expect(screen.getByRole("alert").textContent).toContain("Filter write failed");
   });
 
-  it("uses the verified profile curve for subsequent edits and saves in its assigned slot", async () => {
+  it.each(["complete", "partial", "native partial"])("saves the verified USB curve after a %s profile application", async (outcome) => {
     const bands = makeTestCatalog().default_flat_bands;
     const client = new FakeDacClient({
       ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17", transport: "usb_hid",
@@ -468,18 +472,37 @@ describe("App over DacClient seam", () => {
     });
     client.settings = { ...client.settings, usb_profile_slots: { "local:1": { ie: 160 } } };
     client.profiles = [{ id: "ie", name: "IE 600", master_gain_db: -2, bands, gain: null, dac_filter: null }];
-    vi.spyOn(client, "applyProfile").mockResolvedValue({ ...client.state, master_gain_db: -2,
-      usb_unit: { ...client.state.usb_unit!, profile_revision: 4 } });
+    const slotLabel = outcome === "complete" ? "Studio" : "USER1";
+    client.catalog.eq_presets = client.catalog.eq_presets.map((p) => p.id === 160 ? { ...p, label: slotLabel } : p);
+    const next = { ...client.state, master_gain_db: -2,
+      usb_unit: { ...client.state.usb_unit!, profile_revision: 4 },
+      ble_control_linked: true,
+      ble_companion: { candidates: [], selected: null, verified: true, write_confirmed: false, prompt: null,
+        partial_profile: outcome === "complete" ? null : { slot: 160, id: "ie", name: "IE 600",
+          gain: null, dac_filter: 3, error: "Filter write failed" } },
+    };
+    vi.spyOn(client, "applyProfile").mockResolvedValue(next);
     const save = vi.spyOn(client, "editUsbSlot");
     render(<App client={client} />);
     fireEvent.click(await screen.findByRole("tab", { name: "Equalizer" }));
     const preamp = screen.getByLabelText("Master Gain Preamp") as HTMLInputElement;
     fireEvent.change(preamp, { target: { value: "-4" } });
-    fireEvent.click(screen.getByRole("button", { name: "IE 600" }));
-    await screen.findByText(/Applied IE 600 to USER1. Active curve verified/);
+    if (outcome === "native partial") {
+      act(() => {
+        client.profileFeedback.push({ type: "applied", profile: client.profiles[0], state: next });
+        client.profileListener?.();
+      });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "IE 600" }));
+    }
+    await screen.findByText(`Applied IE 600 to ${slotLabel}. Active curve verified.`);
     expect(preamp.value).toBe("-2");
+    if (outcome !== "complete") {
+      expect(screen.getByRole("alert").textContent).toContain("Filter write failed");
+      expect(screen.getByRole("button", { name: "Apply DAC filter" })).toBeTruthy();
+    }
     expect(save).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
+    fireEvent.click(screen.getByRole("button", { name: `Save to ${slotLabel}` }));
     await waitFor(() => expect(save).toHaveBeenCalledWith(
       { slot: 160, master_gain_db: -2, bands }, "save", { generation: 1, preset: 160, profile_revision: 4 },
     ));

@@ -79,7 +79,8 @@ export function BleCompanionPanel({ state, info, client, onError, busy, complete
         </div>
       )}
       {partial && <div className="actions" role="status">
-        <span>USB EQ applied for {partial.name}. Skipped {skipped}.</span>
+        <span>USB EQ applied for {partial.name}. {partial.error ? `Remaining settings: ${skipped}.` : `Skipped ${skipped}.`}</span>
+        {partial.error && <span role="alert">BLE settings failed. {partial.error}</span>}
         {linked && <button className="btn btn-sm" disabled={busy}
           onClick={() => void completeProfileSettings(partial.id)}>Apply {skipped}</button>}
       </div>}

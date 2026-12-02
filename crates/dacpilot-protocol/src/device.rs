@@ -430,6 +430,8 @@ pub struct BleWritePrompt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub slot: Option<u8>,
     pub id: String,
     pub name: String,

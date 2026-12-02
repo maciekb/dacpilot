@@ -1,3 +1,4 @@
+import { btr17UserSlotLabel, isBtr17UserSlot } from "./btr17UserSlot";
 import { UsbPresetSelect } from "./UsbPresetSelect";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -74,6 +75,7 @@ export function PeqEditor({
   const supportsPeq = caps ? caps.has_peq : true;
   const needsSaveToDac = caps ? caps.peq_needs_save_to_dac : isUsb;
   const activePresetInfo = catalog.eq_presets.find((p) => p.id === state.eq_preset);
+  const firstUserPreset = catalog.eq_presets.find((p) => p.custom);
   const isEditablePreset = activePresetInfo ? activePresetInfo.custom : false;
   const usbOff = isUsb && (caps?.peq_switch_on_device
     ? state.eq_enabled === false
@@ -82,9 +84,9 @@ export function PeqEditor({
   const connection = state.usb_unit?.connection ?? state.session_generation ?? 0;
   const draftKey = `${connection}/${state.eq_preset}`;
   const slot = state.eq_preset;
-  const slotLabel = `USER${(slot ?? 0) - 159}`;
+  const slotLabel = slot === null ? "USER slot" : btr17UserSlotLabel(slot, catalog.eq_presets);
   const draft = btr17Usb ? drafts[draftKey] : undefined;
-  const liveCurve = btr17Usb && slot !== null && slot >= 160 && slot <= 169
+  const liveCurve = btr17Usb && isBtr17UserSlot(slot)
     && state.master_gain_db !== null && state.peq_bands.length === 10
     ? { slot, master_gain_db: state.master_gain_db, bands: state.peq_bands } : undefined;
   const slotCurve = draft?.curve ?? liveCurve;
@@ -432,7 +434,7 @@ export function PeqEditor({
               <select
                 aria-label="Bluetooth EQ Preset"
                 disabled={busy}
-                value={state.eq_preset ?? 160}
+                value={state.eq_preset ?? firstUserPreset?.id ?? ""}
                 onChange={(e) => {
                   const id = Number(e.currentTarget.value);
                   void runPeqAction(() => execute({ type: "set_eq_preset", id }));
@@ -597,16 +599,16 @@ export function PeqEditor({
           </div>
         )}
         {btr17Usb && Object.entries(drafts).filter(([key]) => key.startsWith(`${connection}/`) && (key !== draftKey || usbOff))
-          .map(([key, saved]) => <p className="muted-note" key={key}>Draft retained for USER{saved.curve.slot - 159}. Return to that slot with EQ enabled to continue.</p>)}
+          .map(([key, saved]) => <p className="muted-note" key={key}>Draft retained for {btr17UserSlotLabel(saved.curve.slot, catalog.eq_presets)}. Return to that slot with EQ enabled to continue.</p>)}
 
         {Object.entries(drafts).filter(([key]) => !key.startsWith(`${connection}/`)).map(([key, { curve }]) => (
           <div className="readonly-bar" key={key}>
             <span>Draft from a previous USB connection</span>
             <button className="btn btn-sm" disabled={busy} onClick={() => void runCmd(async () => {
-              const name = `USER${curve.slot - 159} draft`;
+              const name = `${btr17UserSlotLabel(curve.slot, catalog.eq_presets)} draft`;
               const json = await client.exportPeqJson({ name, preamp_db: curve.master_gain_db, bands: curve.bands });
               downloadTextFile(`${name}.json`, json, "application/json;charset=utf-8");
-            })}>Export USER{curve.slot - 159} draft</button>
+            })}>Export {btr17UserSlotLabel(curve.slot, catalog.eq_presets)} draft</button>
             <button className="btn btn-sm" disabled={busy} onClick={() => forgetDraft(key)}>Discard draft</button>
           </div>
         ))}
@@ -627,21 +629,21 @@ export function PeqEditor({
               <div className="readonly-bar">
                 <span className="label">
                   <strong>{activePresetInfo?.label ?? "Current preset"}</strong> is read-only. Select a
-                  USER1–USER10 slot to edit PEQ bands.
+                  USER slot to edit PEQ bands.
                 </span>
                 <button
                   className="btn btn-sm"
-                  disabled={busy}
-                  onClick={() =>
+                  disabled={busy || !firstUserPreset}
+                  onClick={() => firstUserPreset &&
                     runPeqAction(async () => {
                       if (isBle && !state.eq_enabled) {
                         await execute({ type: "set_eq_enabled", enabled: true });
                       }
-                      return execute({ type: "set_eq_preset", id: 160 });
+                      return execute({ type: "set_eq_preset", id: firstUserPreset.id });
                     })
                   }
                 >
-                  Switch to USER1
+                  Switch to {firstUserPreset?.label ?? "USER slot"}
                 </button>
               </div>
             )}

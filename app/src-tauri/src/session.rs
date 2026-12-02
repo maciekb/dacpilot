@@ -2168,6 +2168,7 @@ impl SessionManager {
             let mut send_ble = false;
             if let Some(companion) = device.state.ble_companion.as_mut() {
                 companion.partial_profile = has_ble_settings.then(|| PartialProfile {
+                    error: None,
                     slot: Some(slot),
                     id: profile.id.clone(),
                     name: profile.name.clone(),
@@ -2194,9 +2195,34 @@ impl SessionManager {
                     .as_ref()
                     .and_then(|info| info.partial_profile.as_ref())
                 {
-                    return self
+                    match self
                         .send_pending_profile_settings(&link, generation, pending)
-                        .await;
+                        .await
+                    {
+                        Ok(state) => return Ok(state),
+                        Err(error) => {
+                            // USB already verified the curve. Preserve that result while
+                            // reporting the BLE failure only against its original unit and slot.
+                            let mut device = self.device.lock().await;
+                            let same_usb = device
+                                .link
+                                .as_ref()
+                                .and_then(ActiveLink::usb)
+                                .is_some_and(|active| Arc::ptr_eq(active, usb));
+                            let remaining = device
+                                .state
+                                .ble_companion
+                                .as_mut()
+                                .and_then(|info| info.partial_profile.as_mut())
+                                .filter(|p| p.id == pending.id && p.slot == pending.slot);
+                            match remaining {
+                                Some(remaining) if same_usb => remaining.error = Some(error),
+                                _ => return Err(error),
+                            }
+                            drop(device);
+                            return Ok(self.publish_state().await);
+                        }
+                    }
                 }
             }
             return Ok(state);
@@ -2222,6 +2248,7 @@ impl SessionManager {
         device.last_applied_profile = Some(profile.id.clone());
         if let Some(info) = device.state.ble_companion.as_mut() {
             info.partial_profile = defer_ble.then_some(PartialProfile {
+                error: None,
                 slot,
                 id: profile.id,
                 name: profile.name,
@@ -2288,7 +2315,14 @@ impl SessionManager {
             .native_profile_outcome(id)
             .await
             .unwrap_or_else(|message| ProfileFeedback::Failed { message });
-        let needs_attention = !matches!(outcome, ProfileFeedback::Applied { .. });
+        let needs_attention = match &outcome {
+            ProfileFeedback::Applied { state, .. } => state
+                .ble_companion
+                .as_ref()
+                .and_then(|info| info.partial_profile.as_ref())
+                .is_some_and(|pending| pending.error.is_some()),
+            _ => true,
+        };
         self.profile_feedback.lock().await.push(outcome);
         self.host.notify_profile_feedback(needs_attention);
     }
@@ -4008,49 +4042,84 @@ mod tests {
 
     #[tokio::test]
     async fn retry_after_filter_failure_sends_only_the_missing_filter() {
-        let ((session, _, writes, usb_writes), scenario) = controlled_btr17(true);
-        let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
-        session
-            .discover_ble(usb.session_generation, None)
-            .await
-            .unwrap();
-        let profile = HeadphoneProfile {
-            gain: Some(GainLevel::Low),
-            dac_filter: Some(3),
-            ..ie_600_profile()
-        };
-        remember_assignment(&session, "serial:home", &profile.id, 162).await;
-        scenario.fail_next_filter.store(true, Ordering::SeqCst);
-        assert!(session
-            .apply_headphone_profile(profile)
-            .await
-            .unwrap_err()
-            .contains("Filter write failed"));
-        let partial = session.get_state().await;
-        let remaining = partial
-            .ble_companion
-            .as_ref()
-            .unwrap()
-            .partial_profile
-            .as_ref()
-            .unwrap();
-        assert_eq!((remaining.gain, remaining.dac_filter), (None, Some(3)));
-        let before = usb_writes.lock().unwrap().len();
-        let done = session
-            .complete_profile_settings(PeqTarget::from_state(&partial), "ie")
-            .await
-            .unwrap();
-        assert!(done.ble_companion.unwrap().partial_profile.is_none());
-        assert_eq!(
-            *writes.lock().unwrap(),
-            [
-                DeviceCommand::SetGain {
-                    gain: GainLevel::Low
-                },
-                DeviceCommand::SetDacFilter { id: 3 }
-            ]
-        );
-        assert_eq!(usb_writes.lock().unwrap().len(), before);
+        for entry in ["window", "tray", "automatic"] {
+            let ((session, host, writes, usb_writes), scenario) = controlled_btr17(true);
+            let profile = HeadphoneProfile {
+                gain: Some(GainLevel::Low),
+                dac_filter: Some(3),
+                ..ie_600_profile()
+            };
+            session.save_library_profile(profile.clone()).await.unwrap();
+            remember_assignment(&session, "serial:home", &profile.id, 162).await;
+            scenario.fail_next_filter.store(true, Ordering::SeqCst);
+            let partial = if entry == "automatic" {
+                session
+                    .settings
+                    .lock()
+                    .await
+                    .automatic_usb_profiles
+                    .insert("serial:home".into(), profile.id.clone());
+                session.connect_mode(ConnectMode::Ble).await.unwrap();
+                session.connect_mode(ConnectMode::Usb).await.unwrap()
+            } else {
+                let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
+                session
+                    .discover_ble(usb.session_generation, None)
+                    .await
+                    .unwrap();
+                if entry == "tray" {
+                    session.request_native_profile(Some(&profile.id)).await;
+                    let feedback = session.take_profile_feedback().await;
+                    assert!(matches!(
+                        feedback.as_slice(),
+                        [ProfileFeedback::Applied { .. }]
+                    ));
+                    assert!(host.profile_needs_attention.load(Ordering::SeqCst));
+                    session.get_state().await
+                } else {
+                    session
+                        .apply_headphone_profile(profile.clone())
+                        .await
+                        .unwrap()
+                }
+            };
+            assert_eq!(
+                (partial.eq_preset, partial.master_gain_db),
+                (Some(162), Some(-2.0))
+            );
+            assert_eq!(partial.peq_bands, profile.bands);
+            assert!(partial
+                .usb_unit
+                .as_ref()
+                .unwrap()
+                .automatic_notice
+                .is_none());
+            let remaining = partial
+                .ble_companion
+                .as_ref()
+                .unwrap()
+                .partial_profile
+                .as_ref()
+                .unwrap();
+            assert_eq!(remaining.error.as_deref(), Some("Filter write failed"));
+            assert_eq!((remaining.gain, remaining.dac_filter), (None, Some(3)));
+            let before = usb_writes.lock().unwrap().len();
+            let done = session
+                .complete_profile_settings(PeqTarget::from_state(&partial), "ie")
+                .await
+                .unwrap();
+            assert!(done.ble_companion.unwrap().partial_profile.is_none());
+            assert_eq!(
+                *writes.lock().unwrap(),
+                [
+                    DeviceCommand::SetGain {
+                        gain: GainLevel::Low
+                    },
+                    DeviceCommand::SetDacFilter { id: 3 }
+                ]
+            );
+            assert_eq!(usb_writes.lock().unwrap().len(), before);
+        }
     }
 
     #[tokio::test]

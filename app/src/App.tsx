@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useState } from "react";
 
+import { btr17UserSlotLabel, isBtr17UserSlot } from "./btr17UserSlot";
 import { BleCompanionPanel } from "./BleCompanionPanel";
 import { UsbProfileSlotPicker } from "./UsbProfileSlotPicker";
 import { UsbProfileRecoveryPanel } from "./UsbProfileRecoveryPanel";
@@ -80,7 +81,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
   }, [applied, usbUnit?.connection, state.eq_preset, state.session_generation]);
 
   function recordAppliedProfile(profile: HeadphoneProfile, next: DeviceState) {
-    if (!next.usb_unit || next.eq_preset === null || next.eq_preset < 160 || next.eq_preset > 169) return;
+    if (!next.usb_unit || !isBtr17UserSlot(next.eq_preset)) return;
     const { connection } = next.usb_unit;
     const slot = next.eq_preset;
     setApplied({ connection, slot, name: profile.name });
@@ -101,7 +102,14 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
     } else if (event.type === "choose_slot") {
       setSlotRequest({ profile: event.profile, connection: event.connection, unitId: event.unit_id, target: event.target });
     } else {
-      recordAppliedProfile(event.profile, event.state);
+      const next = event.state;
+      setState((current) => {
+        if (next.usb_unit && current.usb_unit?.connection === next.usb_unit.connection
+            && (current.session_generation ?? 0) <= (next.session_generation ?? 0)
+            && (current.usb_unit.profile_revision ?? 0) < (next.usb_unit.profile_revision ?? 0)) return next;
+        return current;
+      });
+      recordAppliedProfile(event.profile, next);
     }
   });
 
@@ -344,7 +352,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
               onReapply={matching && profile ? () => { void runCmd(() => requestProfile(profile)); } : undefined} />;
           })}
           {applied && !state.usb_profile_recoveries?.[usbUnit?.id ?? ""] && applied.connection === usbUnit?.connection && applied.slot === state.eq_preset && (
-            <p role="status">Applied {applied.name} to USER{applied.slot - 159}. Active curve verified.</p>
+            <p role="status">Applied {applied.name} to {btr17UserSlotLabel(applied.slot, catalog.eq_presets)}. Active curve verified.</p>
           )}
           {isUsb && state.usb_unit && (
             <UsbUnitPicker key={state.usb_unit.connection} unit={state.usb_unit}
