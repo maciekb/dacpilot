@@ -10,7 +10,11 @@ The app and CLI show a snapshot of a connected Device called **Device State**. I
 
 A **Transport** is a channel DacPilot uses to monitor and control a Device. The available Transport can change with the connection or the Device's hardware switch.
 
-On the BTR17, BLE reads battery and Bluetooth telemetry and controls settings such as gain, volume, and display. With USB audio active, USB HID controls UAC PEQ and the operating system reports the audio format. DacPilot adds BLE controls to a USB connection when both transports identify the same physical unit. If the match is missing or ambiguous, the Device stays on USB. The [BTR17 protocol specification](btr17-protocol.md) records the verified firmware behavior.
+On the BTR17, BLE reads battery and Bluetooth telemetry and controls settings such as gain, volume, and display. With USB audio active, USB HID controls UAC PEQ and the operating system reports the audio format. Matching serial numbers enable BLE controls immediately. If either serial is missing on BTR17, the desktop app automatically reads a single same-model BLE companion. With multiple candidates, choose one by name and peripheral ID. A conflicting serial excludes that candidate. The [BTR17 protocol specification](btr17-protocol.md) records the verified firmware behavior.
+
+The app labels a model match and shows its peripheral ID. On the first settings change, check the device and the requested action, then confirm to execute it. The tray, shortcuts and profiles use the same permission. A brief BLE disconnect keeps USB audio and PEQ available. Only the selected BLE source can resume this session's permission. Switching sources, reconnecting USB or restarting the app requires fresh confirmation.
+
+An automatic Headphone Profile can apply USB PEQ immediately. If BLE control is unavailable, the app shows which profile was partially applied. Choose **Apply profile** to apply its remaining settings. Confirming another change never replays the profile. Danger Actions retain their own confirmation.
 
 The [`--transport`](reference/cli.md#--transport) option lets you choose how the CLI opens a connection. On Linux, USB HID access can require the [DacPilot udev rule](../README.md#linux-usb-hid-permissions-udev).
 

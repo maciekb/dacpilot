@@ -1,17 +1,17 @@
 use std::time::Duration;
 
 use btleplug::api::{
-    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
-    ScanFilter, WriteType,
+    Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
+    PeripheralProperties, ScanFilter, WriteType,
 };
-use btleplug::platform::{Manager, Peripheral};
+use btleplug::platform::{Adapter, Manager, Peripheral};
 use dacpilot_protocol::codec::{
     apply_ble_response, ble_encode_command, ble_encode_danger_action, ble_full_state_plan,
     ble_live_telemetry_plan, ble_match_response, ble_reload_peq_plan, format_gaia_v3_cmd_hex,
     BleExchangeStep, BleFrameMatch, BleMatchKey, DecodedBleFrame, PostWriteSync, ProtocolError,
 };
 use dacpilot_protocol::command::{CommandOutcome, DangerAction, DeviceCommand, SyncedPeq};
-use dacpilot_protocol::device::{DeviceState, PeqBand, TransportKind};
+use dacpilot_protocol::device::{BleCandidate, DeviceState, PeqBand, TransportKind};
 use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry, ProtocolFamily};
 use dacpilot_protocol::fiio_gaia_v3::{
     cmd, decode_ble_peq_band, encode_ble_request, FiioGaiaFrame, BATTERY_LEVEL_CHAR_UUID,
@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::trace::protocol_tracer;
-use crate::TransportError;
+use crate::{CompanionScan, CompanionTarget, DeviceIdentity, TransportError};
 
 /// Internal Raw Link seam isolating BLE GATT byte I/O from protocol execution.
 pub trait BleRawLink: Send + Sync {
@@ -113,7 +113,8 @@ impl BleRawLink for BtleplugRawLink {
 }
 
 pub struct BleBtr17Transport {
-    identity: Option<crate::DeviceIdentity>,
+    identity: Option<DeviceIdentity>,
+    candidate: Option<BleCandidate>,
     driver: &'static dyn DeviceDriver,
     link: Box<dyn BleRawLink>,
     io_lock: Mutex<()>,
@@ -140,6 +141,7 @@ impl BleBtr17Transport {
     ) -> Self {
         Self {
             identity: None,
+            candidate: None,
             driver,
             link,
             io_lock: Mutex::new(()),
@@ -226,74 +228,196 @@ impl BleBtr17Transport {
         self.identity.as_ref()
     }
 
-    pub async fn connect(scan_timeout: Duration) -> Result<Self, TransportError> {
-        Self::connect_matching(scan_timeout, None).await
+    pub fn candidate(&self) -> Option<&BleCandidate> {
+        self.candidate.as_ref()
     }
 
-    pub async fn connect_companion(
-        scan_timeout: Duration,
-        usb: &crate::DeviceIdentity,
-    ) -> Result<Self, TransportError> {
-        Self::connect_matching(scan_timeout, Some(usb)).await
-    }
-
-    async fn connect_matching(
-        scan_timeout: Duration,
-        expected: Option<&crate::DeviceIdentity>,
-    ) -> Result<Self, TransportError> {
+    async fn adapter() -> Result<Adapter, TransportError> {
         let manager = Manager::new()
             .await
             .map_err(|e| TransportError::Ble(e.to_string()))?;
-        let adapters = manager
+        manager
             .adapters()
             .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?;
-        let adapter = adapters
+            .map_err(|e| TransportError::Ble(e.to_string()))?
             .into_iter()
             .next()
-            .ok_or_else(|| TransportError::Ble("No Bluetooth adapter found".into()))?;
+            .ok_or_else(|| TransportError::Ble("No Bluetooth adapter found".into()))
+    }
 
+    pub async fn connect(scan_timeout: Duration) -> Result<Self, TransportError> {
+        let adapter = Self::adapter().await?;
         tokio::time::sleep(Duration::from_millis(250)).await;
         adapter
             .start_scan(ScanFilter::default())
             .await
             .map_err(|e| TransportError::Ble(e.to_string()))?;
-
-        let deadline = tokio::time::Instant::now() + scan_timeout;
-        let mut found: Option<(Peripheral, &'static dyn DeviceDriver)> = None;
-
-        while tokio::time::Instant::now() < deadline {
-            let peripherals = adapter
-                .peripherals()
-                .await
-                .map_err(|e| TransportError::Ble(e.to_string()))?;
-
-            for p in peripherals {
-                if let Ok(Some(props)) = p.properties().await {
-                    if let Some(driver) = match_ble_driver(&props) {
-                        if expected.is_some_and(|id| id.driver != driver.id()) {
-                            continue;
-                        }
-                        if expected.is_some() && found.is_some() {
-                            let _ = adapter.stop_scan().await;
-                            return Err(TransportError::NotFound("Unambiguous BLE companion"));
-                        }
-                        found = Some((p, driver));
-                        if expected.is_none() {
-                            break;
+        let found = timeout(scan_timeout, async {
+            loop {
+                for p in adapter
+                    .peripherals()
+                    .await
+                    .map_err(|error| TransportError::Ble(error.to_string()))?
+                {
+                    if let Ok(Some(props)) = p.properties().await {
+                        if let Some(driver) = match_ble_driver(&props) {
+                            let name = props
+                                .local_name
+                                .unwrap_or_else(|| driver.model_name().into());
+                            return Ok::<_, TransportError>((p, driver, name));
                         }
                     }
                 }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            if found.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-
+        })
+        .await;
         let _ = adapter.stop_scan().await;
-        let (peripheral, driver) = found.ok_or(TransportError::NotFound("Supported BLE DAC"))?;
+        let (p, driver, name) =
+            found.map_err(|_| TransportError::NotFound("Supported BLE DAC"))??;
+        Self::open(p, driver, name, None).await
+    }
 
+    /// Collect a whole advertisement window. Cached, disconnected peripherals do not count.
+    pub async fn discover_companion(
+        scan_timeout: Duration,
+        target: &CompanionTarget,
+        pinned: Option<&str>,
+        connect: bool,
+    ) -> Result<CompanionScan<Self>, TransportError> {
+        let adapter = Self::adapter().await?;
+        let mut events = adapter
+            .events()
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        adapter
+            .start_scan(ScanFilter::default())
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))?;
+        let mut seen = std::collections::HashSet::new();
+        let _ = timeout(scan_timeout, async {
+            while let Some(event) = events.next().await {
+                match event {
+                    CentralEvent::DeviceDiscovered(id)
+                    | CentralEvent::DeviceUpdated(id)
+                    | CentralEvent::DeviceConnected(id)
+                    | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+                    | CentralEvent::ServiceDataAdvertisement { id, .. }
+                    | CentralEvent::ServicesAdvertisement { id, .. } => {
+                        seen.insert(id);
+                    }
+                    CentralEvent::DeviceDisconnected(id) => {
+                        seen.remove(&id);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let _ = adapter.stop_scan().await;
+        let mut candidates = Vec::new();
+        let mut devices = std::collections::HashMap::new();
+        for p in adapter
+            .peripherals()
+            .await
+            .map_err(|e| TransportError::Ble(e.to_string()))?
+        {
+            let Ok(Some(props)) = p.properties().await else {
+                continue;
+            };
+            let Some(driver) = match_ble_driver(&props) else {
+                continue;
+            };
+            if driver.id() != target.driver
+                || (!seen.contains(&p.id()) && !p.is_connected().await.unwrap_or(false))
+            {
+                continue;
+            }
+            // With a USB serial, exclude known conflicting BLE serials before offering a choice.
+            if target.identity.is_some() {
+                let Ok(already_connected) = p.is_connected().await else {
+                    continue;
+                };
+                let identity = timeout(Duration::from_secs(8), async {
+                    if !already_connected {
+                        p.connect()
+                            .await
+                            .map_err(|error| TransportError::Ble(error.to_string()))?;
+                    }
+                    p.discover_services()
+                        .await
+                        .map_err(|error| TransportError::Ble(error.to_string()))?;
+                    Self::read_identity(&p, driver.id()).await
+                })
+                .await;
+                if !already_connected {
+                    let _ = timeout(Duration::from_secs(2), p.disconnect()).await;
+                }
+                let Ok(Ok(identity)) = identity else { continue };
+                if target.match_unit(driver.id(), identity.as_ref()).is_none() {
+                    continue;
+                }
+            }
+            let candidate = BleCandidate {
+                id: p.id().to_string(),
+                name: props
+                    .local_name
+                    .unwrap_or_else(|| driver.model_name().into()),
+            };
+            devices.insert(candidate.id.clone(), (p, driver));
+            candidates.push(candidate);
+        }
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        let connection = if connect {
+            if let Some(selected) = CompanionTarget::select(&candidates, pinned) {
+                let (p, driver) = devices
+                    .remove(&selected.id)
+                    .expect("candidate came from scan");
+                Some(Self::open(p, driver, selected.name.clone(), Some(target)).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(CompanionScan {
+            candidates,
+            connection,
+        })
+    }
+
+    async fn read_identity(
+        peripheral: &Peripheral,
+        driver: &'static str,
+    ) -> Result<Option<DeviceIdentity>, TransportError> {
+        let dis = btleplug::api::bleuuid::uuid_from_u16(0x180a);
+        let serial = btleplug::api::bleuuid::uuid_from_u16(0x2a25);
+        let chars = peripheral.characteristics();
+        let Some(ch) = chars.iter().find(|c| {
+            c.service_uuid == dis && c.uuid == serial && c.properties.contains(CharPropFlags::READ)
+        }) else {
+            return Ok(None);
+        };
+        let bytes = timeout(Duration::from_secs(1), peripheral.read(ch))
+            .await
+            .map_err(|_| TransportError::Ble("Reading the BLE serial timed out".into()))?
+            .map_err(|error| TransportError::Ble(error.to_string()))?;
+        Ok(std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|serial| DeviceIdentity::from_serial(driver, serial)))
+    }
+
+    async fn open(
+        peripheral: Peripheral,
+        driver: &'static dyn DeviceDriver,
+        name: String,
+        expected: Option<&CompanionTarget>,
+    ) -> Result<Self, TransportError> {
+        let candidate = BleCandidate {
+            id: peripheral.id().to_string(),
+            name,
+        };
         // Fail fast before touching GATT if the matched driver's BLE protocol is unimplemented.
         if let Some(protocol) = driver.ble_protocol() {
             let caps = driver.capabilities(TransportKind::Ble);
@@ -306,44 +430,48 @@ impl BleBtr17Transport {
             .is_connected()
             .await
             .map_err(|e| TransportError::Ble(e.to_string()))?;
-        if !was_connected {
+        let result = timeout(Duration::from_secs(10), async {
+            if !was_connected {
+                peripheral
+                    .connect()
+                    .await
+                    .map_err(|e| TransportError::Ble(e.to_string()))?;
+            }
             peripheral
-                .connect()
+                .discover_services()
                 .await
                 .map_err(|e| TransportError::Ble(e.to_string()))?;
+            Self::open_services(peripheral.clone(), driver, candidate, expected).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(TransportError::Ble("Opening BLE services timed out".into())));
+        if result.is_err() && !was_connected {
+            let _ = timeout(Duration::from_secs(2), peripheral.disconnect()).await;
         }
+        result
+    }
 
-        peripheral
-            .discover_services()
-            .await
-            .map_err(|e| TransportError::Ble(e.to_string()))?;
-
+    async fn open_services(
+        peripheral: Peripheral,
+        driver: &'static dyn DeviceDriver,
+        candidate: BleCandidate,
+        expected: Option<&CompanionTarget>,
+    ) -> Result<Self, TransportError> {
         let cmd_uuid = Uuid::parse_str(GAIA_BLE_COMMAND_UUID).unwrap();
         let rsp_uuid = Uuid::parse_str(GAIA_BLE_RESPONSE_UUID).unwrap();
         let bat_uuid = Uuid::parse_str(BATTERY_LEVEL_CHAR_UUID).unwrap();
 
         let chars = peripheral.characteristics();
-        // Standard Device Information service / Serial Number String. A peripheral
-        // identifier, advertised model, or Bluetooth address alone cannot identify its USB peer.
-        let dis = btleplug::api::bleuuid::uuid_from_u16(0x180a);
-        let serial_uuid = btleplug::api::bleuuid::uuid_from_u16(0x2a25);
-        let mut identity = None;
-        if let Some(ch) = chars.iter().find(|c| {
-            c.service_uuid == dis
-                && c.uuid == serial_uuid
-                && c.properties.contains(CharPropFlags::READ)
-        }) {
-            if let Ok(Ok(bytes)) = timeout(Duration::from_secs(1), peripheral.read(ch)).await {
-                identity = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|serial| crate::DeviceIdentity::from_serial(driver.id(), serial));
+        let identity = match Self::read_identity(&peripheral, driver.id()).await {
+            Err(error) if expected.is_some_and(|target| target.identity.is_some()) => {
+                return Err(error)
             }
-        }
-        if expected.is_some_and(|usb| !usb.matches(identity.as_ref())) {
-            if !was_connected {
-                let _ = peripheral.disconnect().await;
-            }
-            return Err(TransportError::NotFound("Verified BLE companion"));
+            result => result.unwrap_or_default(),
+        };
+        if expected
+            .is_some_and(|target| target.match_unit(driver.id(), identity.as_ref()).is_none())
+        {
+            return Err(TransportError::NotFound("Matching BLE companion"));
         }
         let cmd_char = chars
             .iter()
@@ -423,6 +551,7 @@ impl BleBtr17Transport {
         };
         let mut transport = Self::from_raw_link(driver, Box::new(link), true);
         transport.identity = identity;
+        transport.candidate = Some(candidate);
         Ok(transport)
     }
 

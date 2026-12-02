@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { BleCompanionPanel } from "./BleCompanionPanel";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { CommitSlider } from "./CommitSlider";
 import { tauriDacClient, type DacClient } from "./dacClient";
@@ -214,6 +215,10 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
 
       <div className="app-body">
         <main className="content-grid">
+          {isUsb && state.ble_companion && (
+            <BleCompanionPanel state={state} info={state.ble_companion} client={client}
+              onError={setError} profiles={profiles} applyProfile={applyProfile} />
+          )}
           {error && (
             <div className="banner-error row">
               <span>{error}</span>

@@ -152,6 +152,20 @@ export interface ButtonMappingCatalog {
   wheel_double: ButtonOption[];
 }
 
+export interface BleCandidate {
+  id: string;
+  name: string;
+}
+
+export interface BleCompanion {
+  candidates: BleCandidate[];
+  selected: BleCandidate | null;
+  verified: boolean;
+  write_confirmed: boolean;
+  prompt: { token: number; action: string } | null;
+  partial_profile: Pick<HeadphoneProfile, "id" | "name"> | null;
+}
+
 export interface DeviceState {
   session_generation?: number;
   connected: boolean;
@@ -160,6 +174,7 @@ export interface DeviceState {
   capabilities: DeviceCapabilities | null;
   transport: TransportKind | null;
   ble_control_linked: boolean;
+  ble_companion?: BleCompanion;
   model: string;
   device_name: string | null;
   firmware_version: string | null;

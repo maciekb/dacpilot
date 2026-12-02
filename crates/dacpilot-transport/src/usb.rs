@@ -29,6 +29,7 @@ pub trait UsbRawLink: Send + Sync {
 
 struct HidapiRawLink {
     device: Mutex<HidDevice>,
+    path: std::ffi::CString,
 }
 
 impl UsbRawLink for HidapiRawLink {
@@ -56,7 +57,10 @@ impl UsbRawLink for HidapiRawLink {
     }
 
     fn is_present(&self) -> bool {
-        UsbBtr17Transport::is_present()
+        HidApi::new().is_ok_and(|api| {
+            api.device_list()
+                .any(|info| info.path() == self.path.as_c_str())
+        })
     }
 }
 
@@ -64,6 +68,7 @@ type AudioFormatReader = Box<dyn Fn(&dyn DeviceDriver) -> Option<UsbAudioFormat>
 
 pub struct UsbBtr17Transport {
     identity: Option<crate::DeviceIdentity>,
+    ambiguous_serial: bool,
     driver: &'static dyn DeviceDriver,
     link: Box<dyn UsbRawLink>,
     io_lock: Mutex<()>,
@@ -101,6 +106,7 @@ impl UsbBtr17Transport {
             io_lock: Mutex::new(()),
             audio_reader,
             identity: None,
+            ambiguous_serial: false,
             detected_band_count: AtomicU8::new(initial_bands),
             enable_pacing,
         }
@@ -151,6 +157,7 @@ impl UsbBtr17Transport {
             driver,
             Box::new(HidapiRawLink {
                 device: Mutex::new(device),
+                path: target.path().to_owned(),
             }),
             Box::new(query_usb_audio_format_for_driver),
             true,
@@ -164,12 +171,18 @@ impl UsbBtr17Transport {
                             && info.serial_number().map(str::trim) == Some(serial.trim())
                     })
                     .count();
-                if matches == 1 {
-                    transport.identity = crate::DeviceIdentity::from_serial(driver.id(), serial);
-                }
+                transport.identity = crate::DeviceIdentity::from_serial(driver.id(), serial);
+                transport.ambiguous_serial = matches > 1 && transport.identity.is_some();
             }
         }
         Ok(transport)
+    }
+
+    pub fn companion_target(&self) -> Option<crate::CompanionTarget> {
+        if self.ambiguous_serial || !self.capabilities().benefits_from_ble_companion() {
+            return None;
+        }
+        crate::CompanionTarget::new(self.driver.id(), self.identity.as_ref())
     }
 
     pub fn companion_identity(&self) -> Option<&crate::DeviceIdentity> {
@@ -184,6 +197,18 @@ impl UsbBtr17Transport {
 
     pub fn is_link_present(&self) -> bool {
         self.link.is_present()
+    }
+
+    /// Reused HID paths can outlive a physical attachment. Check the original
+    /// BTR17 handle with a read-only query before using its BLE companion.
+    pub fn companion_usb_is_live(&self) -> bool {
+        if self.driver.id() != "fiio-btr17" {
+            return self.is_link_present();
+        }
+        matches!(
+            self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 250),
+            Ok(Some(UsbHidEvent::EqPreset(_)))
+        )
     }
 
     pub fn exchange(

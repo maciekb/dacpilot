@@ -33,6 +33,8 @@ export interface DacClient {
   connectDevice(mode: ConnectMode): Promise<DeviceState>;
   disconnectDevice(): Promise<DeviceState>;
   refreshState(): Promise<DeviceState>;
+  discoverBle(generation: number, selection: string | null): Promise<DeviceState>;
+  answerBlePrompt(generation: number, token: number, id: string, allow: boolean): Promise<void>;
   executeCommand(command: DeviceCommand, target?: PeqTarget): Promise<DeviceState>;
   dangerAction(action: DangerAction, confirmToken: "CONFIRM"): Promise<DeviceState>;
   listProfiles(): Promise<HeadphoneProfile[]>;
@@ -62,6 +64,8 @@ export function createTauriDacClient(): DacClient {
     setAppSettings: (settings) => invoke<AppSettings>("set_app_settings", { settings }),
     connectDevice: (mode) => invoke<DeviceState>("connect_device", { mode }),
     disconnectDevice: () => invoke<DeviceState>("disconnect_device"),
+    discoverBle: (generation, selection) => invoke("discover_ble", { generation, selection }),
+    answerBlePrompt: (generation, token, id, allow) => invoke("answer_ble_prompt", { generation, token, id, allow }),
     refreshState: () => invoke<DeviceState>("refresh_state"),
     executeCommand: (command, target) => invoke<DeviceState>("execute_device_command", { command, target }),
     dangerAction: (action, confirmToken) =>

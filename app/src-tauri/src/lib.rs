@@ -63,6 +63,26 @@ async fn disconnect_device(state: State<'_, Arc<SessionManager>>) -> Result<Devi
 }
 
 #[tauri::command]
+async fn discover_ble(
+    generation: u64,
+    selection: Option<String>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.discover_ble(generation, selection).await
+}
+
+#[tauri::command]
+async fn answer_ble_prompt(
+    generation: u64,
+    token: u64,
+    id: String,
+    allow: bool,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), String> {
+    state.answer_ble_prompt(generation, token, &id, allow).await
+}
+
+#[tauri::command]
 async fn refresh_state(state: State<'_, Arc<SessionManager>>) -> Result<DeviceState, String> {
     state.refresh_full().await
 }
@@ -215,6 +235,8 @@ pub fn run() {
             connect_device,
             disconnect_device,
             refresh_state,
+            discover_ble,
+            answer_ble_prompt,
             execute_device_command,
             parse_autoeq_text,
             export_autoeq_text,

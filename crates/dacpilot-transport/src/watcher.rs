@@ -160,7 +160,9 @@ impl DeviceWatcher {
             let mut next_usb_retry = Instant::now();
 
             loop {
-                if !shared_bg.enabled.load(Ordering::Relaxed) {
+                if !shared_bg.enabled.load(Ordering::Relaxed)
+                    && !shared_bg.usb_connected.load(Ordering::Relaxed)
+                {
                     tokio::select! {
                         _ = shared_bg.wake.notified() => {
                             ble_backoff.reset();

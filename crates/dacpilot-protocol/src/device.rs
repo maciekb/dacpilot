@@ -292,6 +292,41 @@ pub struct DeviceDisplay {
     pub sections: DeviceSections,
 }
 
+/// OS peripheral ID is stable within a host and identifies a BLE source, not a USB device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleCandidate {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleWritePrompt {
+    pub token: u64,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialProfile {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleCompanion {
+    pub candidates: Vec<BleCandidate>,
+    pub selected: Option<BleCandidate>,
+    pub verified: bool,
+    pub write_confirmed: bool,
+    pub prompt: Option<BleWritePrompt>,
+    pub partial_profile: Option<PartialProfile>,
+}
+
+impl BleCompanion {
+    pub fn allows_writes(&self) -> bool {
+        self.selected.is_some() && (self.verified || self.write_confirmed)
+    }
+}
+
 /// Device-agnostic snapshot of a connected DAC/AMP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
@@ -312,6 +347,8 @@ pub struct DeviceState {
     /// True when a USB HID session also has an active BLE GATT control side-channel (`USB + BLE`).
     #[serde(default)]
     pub ble_control_linked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ble_companion: Option<BleCompanion>,
     pub model: String,
     pub device_name: Option<String>,
     pub firmware_version: Option<String>,
@@ -546,6 +583,18 @@ impl DeviceState {
                 } else {
                     "USB HID".into()
                 });
+                if let Some(info) = &self.ble_companion {
+                    if self.ble_control_linked && !info.verified {
+                        let access = if info.allows_writes() {
+                            "control enabled"
+                        } else {
+                            "read only"
+                        };
+                        parts.push(format!("BLE matched by model ({access})"));
+                    } else if !self.ble_control_linked && info.selected.is_some() {
+                        parts.push("BLE connection lost".into());
+                    }
+                }
                 if let Some(fmt) = &self.usb_audio_format {
                     parts.push(fmt.compact_label());
                 }
@@ -580,6 +629,7 @@ impl DeviceState {
     pub fn mark_stale(&mut self) {
         self.connected = false;
         self.ble_control_linked = false;
+        self.ble_companion = None;
         self.stale = !self.model.is_empty();
         self.sync_derived();
     }
