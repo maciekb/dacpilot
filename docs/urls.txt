@@ -17,6 +17,11 @@ README.md#versioning--releases
 README.md#workspace-layout
 docs/adr/0001-frontend-owns-peq-biquad-math.md
 docs/adr/0001-frontend-owns-peq-biquad-math.md#0001--frontend-owns-rbj-biquad-peq-curve-math
+docs/adr/0002-btr17-usb-profile-slot-assignments.md
+docs/adr/0002-btr17-usb-profile-slot-assignments.md#0002--assign-btr17-usb-profile-slots-per-physical-device
+docs/adr/0002-btr17-usb-profile-slot-assignments.md#applying-a-profile-for-listening
+docs/adr/0002-btr17-usb-profile-slot-assignments.md#device-and-profile-assignments
+docs/adr/0002-btr17-usb-profile-slot-assignments.md#saving-a-user-slot
 docs/agents/domain.md
 docs/agents/domain.md#before-exploring
 docs/agents/domain.md#domain-docs

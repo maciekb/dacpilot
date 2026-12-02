@@ -7,11 +7,13 @@ mod tray;
 
 use std::sync::Arc;
 
+use dacpilot_protocol::UsbSlotCurve;
 use dacpilot_protocol::{
     export_autoeq_txt, export_peq_json, format_anonymized_trace_log, inspect_dfu_image,
     parse_autoeq_txt, parse_peq_json, DangerAction, DeviceCatalog, DeviceCommand, DeviceState,
     DfuReport, DriverRegistry, HeadphoneProfile, PeqProfileData, TraceEntry,
 };
+use dacpilot_transport::usb::{UsbSlotAction, UsbSlotResult};
 use dacpilot_transport::{protocol_tracer, NowPlayingInfo};
 use tauri::{AppHandle, Manager, State};
 
@@ -63,6 +65,15 @@ async fn disconnect_device(state: State<'_, Arc<SessionManager>>) -> Result<Devi
 }
 
 #[tauri::command]
+async fn choose_usb_unit(
+    connection: u64,
+    choice: session::UsbUnitChoice,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.choose_usb_unit(connection, choice).await
+}
+
+#[tauri::command]
 async fn discover_ble(
     generation: u64,
     selection: Option<String>,
@@ -85,6 +96,16 @@ async fn answer_ble_prompt(
 #[tauri::command]
 async fn refresh_state(state: State<'_, Arc<SessionManager>>) -> Result<DeviceState, String> {
     state.refresh_full().await
+}
+
+#[tauri::command]
+async fn edit_usb_slot(
+    target: session::PeqTarget,
+    curve: UsbSlotCurve,
+    action: UsbSlotAction,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<UsbSlotResult, String> {
+    state.edit_usb_slot(target, curve, action).await
 }
 
 #[tauri::command]
@@ -122,25 +143,59 @@ fn list_profiles(app: AppHandle) -> Vec<HeadphoneProfile> {
 }
 
 #[tauri::command]
-fn save_profile(
+async fn save_profile(
     profile: HeadphoneProfile,
-    app: AppHandle,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<Vec<HeadphoneProfile>, String> {
-    profiles::save_profile(&app, profile)
+    state.save_library_profile(profile).await
 }
 
 #[tauri::command]
-fn delete_profile(id: String, app: AppHandle) -> Result<Vec<HeadphoneProfile>, String> {
-    profiles::delete_profile(&app, &id)
+async fn delete_profile(
+    id: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<Vec<HeadphoneProfile>, String> {
+    state.delete_library_profile(&id).await
+}
+
+#[tauri::command]
+async fn set_automatic_usb_profile(
+    connection: u64,
+    unit_id: String,
+    profile_id: Option<String>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<AppSettings, String> {
+    state
+        .set_automatic_usb_profile(connection, &unit_id, profile_id)
+        .await
+}
+
+#[tauri::command]
+async fn take_profile_feedback(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<Vec<session::ProfileFeedback>, String> {
+    Ok(state.take_profile_feedback().await)
 }
 
 #[tauri::command]
 async fn apply_profile(
     profile: HeadphoneProfile,
     target: Option<session::PeqTarget>,
+    choice: Option<session::UsbSlotChoice>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<DeviceState, String> {
-    state.apply_profile_checked(profile, target).await
+    state
+        .assign_and_apply_profile(profile, target, choice)
+        .await
+}
+
+#[tauri::command]
+async fn complete_profile_settings(
+    target: session::PeqTarget,
+    profile_id: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.complete_profile_settings(target, &profile_id).await
 }
 
 #[tauri::command]
@@ -212,6 +267,8 @@ pub fn run() {
                 init_tauri_session(handle, Arc::clone(&tray_controller))
             });
             app.manage(Arc::clone(&session));
+            app.manage(Arc::clone(&tray_controller));
+            tray_controller.set_profiles(handle, &profiles::load_profiles(handle));
             let _ = tray_controller.setup(handle, Arc::clone(&session));
             let initial_settings = session.settings_snapshot_blocking();
             let _ = shortcuts::sync_global_shortcuts(handle, &session, &initial_settings);
@@ -235,9 +292,12 @@ pub fn run() {
             connect_device,
             disconnect_device,
             refresh_state,
+            choose_usb_unit,
+            set_automatic_usb_profile,
             discover_ble,
             answer_ble_prompt,
             execute_device_command,
+            edit_usb_slot,
             parse_autoeq_text,
             export_autoeq_text,
             parse_peq_json_text,
@@ -246,6 +306,8 @@ pub fn run() {
             save_profile,
             delete_profile,
             apply_profile,
+            take_profile_feedback,
+            complete_profile_settings,
             get_now_playing,
             get_protocol_trace,
             clear_protocol_trace,

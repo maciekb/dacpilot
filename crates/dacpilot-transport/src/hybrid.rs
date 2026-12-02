@@ -27,6 +27,10 @@ impl DeviceIdentity {
         })
     }
 
+    pub fn serial(&self) -> &str {
+        &self.serial
+    }
+
     pub fn matches(&self, candidate: Option<&Self>) -> bool {
         candidate == Some(self)
     }

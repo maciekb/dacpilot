@@ -37,6 +37,8 @@ pub enum TransportError {
     Ble(String),
     #[error("USB HID error: {0}")]
     Usb(String),
+    #[error("USB profile application interrupted. Some settings may have reached the BTR17. {0}")]
+    UsbProfileInterrupted(String),
     #[error("command 0x{0:06x} timed out")]
     Timeout(u32),
     #[error("operation not supported on active transport ({0:?})")]

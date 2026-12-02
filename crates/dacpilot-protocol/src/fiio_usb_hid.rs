@@ -86,8 +86,8 @@ pub fn encode_set_eq_preset(preset_id: u8) -> [u8; BTR17_HID_REPORT_LEN] {
     encode_set(hid_cmd::EQ_PRESET, &[preset_id])
 }
 
-pub fn encode_save_to_dac() -> [u8; BTR17_HID_REPORT_LEN] {
-    encode_set(hid_cmd::SAVE_TO_DAC, &[0xA1])
+pub fn encode_save_to_dac(slot: u8) -> [u8; BTR17_HID_REPORT_LEN] {
+    encode_set(hid_cmd::SAVE_TO_DAC, &[slot])
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +104,41 @@ pub enum UsbHidEvent {
     BandCount(u8),
     EqEnabled(bool),
     Raw(Vec<u8>),
+}
+
+/// Correlate a FiiO reply with its request. BTR17 GETs can be interleaved with
+/// SET echoes and late replies for other band indices.
+pub fn decode_exchange_reply(
+    request: &[u8; BTR17_HID_REPORT_LEN],
+    raw: &[u8],
+    btr17: bool,
+) -> Option<UsbHidEvent> {
+    let data = raw.strip_prefix(&[BTR17_HID_REPORT_ID]).unwrap_or(raw);
+    let command = request[5];
+    if *data.get(4)? != command {
+        return None;
+    }
+    if btr17 && request[1] == 0xbb {
+        let len = usize::from(*data.get(5)?);
+        if !data.starts_with(&[0xbb, 0x0b, 0, 0]) || data.get(6 + len..8 + len)? != [0, 0xee] {
+            return None;
+        }
+        let expected_len = match command {
+            hid_cmd::PEQ_BAND => {
+                if data.get(6)? != &request[7] || PeqFilterType::try_from(*data.get(13)?).is_err() {
+                    return None;
+                }
+                8
+            }
+            hid_cmd::MASTER_GAIN => 2,
+            hid_cmd::EQ_PRESET | hid_cmd::BAND_COUNT | hid_cmd::EQ_SWITCH => 1,
+            _ => len,
+        };
+        if len != expected_len {
+            return None;
+        }
+    }
+    decode_input_report(data)
 }
 
 /// Parse an Input Report payload (with or without leading Report ID `0x07`).
@@ -157,6 +192,42 @@ pub fn decode_input_report(raw: &[u8]) -> Option<UsbHidEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn btr17_get_correlates_only_complete_replies_for_the_requested_band() {
+        let request = encode_get(hid_cmd::PEQ_BAND, &[5]);
+        let valid = [
+            7, 0xbb, 0x0b, 0, 0, 21, 8, 5, 0, 0, 3, 0xe8, 0, 71, 0, 0, 0xee,
+        ];
+        for reply in [&valid[..], &valid[1..]] {
+            assert!(
+                matches!(decode_exchange_reply(&request, reply, true), Some(UsbHidEvent::Band(b)) if b.index == 5 && b.freq_hz == 1000)
+            );
+        }
+        for (byte, value) in [
+            (1, 0xaa),
+            (2, 0x0a),
+            (5, 22),
+            (6, 9),
+            (7, 4),
+            (14, 3),
+            (16, 0),
+        ] {
+            let mut invalid = valid;
+            invalid[byte] = value;
+            assert_eq!(decode_exchange_reply(&request, &invalid, true), None);
+        }
+        assert_eq!(decode_exchange_reply(&request, &valid[..15], true), None);
+        let mut set_echo = valid;
+        set_echo[1..3].copy_from_slice(&[0xaa, 0x0a]);
+        assert_eq!(decode_exchange_reply(&request, &set_echo, true), None);
+        assert!(decode_exchange_reply(&request, &set_echo, false).is_some());
+        // A truthful trailer does not make a short band payload valid.
+        assert_eq!(
+            decode_exchange_reply(&request, &[7, 0xbb, 0x0b, 0, 0, 21, 1, 5, 0, 0xee], true),
+            None
+        );
+    }
 
     #[test]
     fn usb_hid_frame_encoding_and_decoding() {

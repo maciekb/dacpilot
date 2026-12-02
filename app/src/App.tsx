@@ -1,15 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 
+import { btr17UserSlotLabel, isBtr17UserSlot } from "./btr17UserSlot";
 import { BleCompanionPanel } from "./BleCompanionPanel";
+import { UsbProfileSlotPicker } from "./UsbProfileSlotPicker";
+import { UsbProfileRecoveryPanel } from "./UsbProfileRecoveryPanel";
+import { UsbUnitPicker } from "./UsbUnitPicker";
 import { UsbPresetSelect } from "./UsbPresetSelect";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { CommitSlider } from "./CommitSlider";
-import { tauriDacClient, type DacClient } from "./dacClient";
+import { tauriDacClient, type DacClient, type PeqTarget, type ProfileFeedback, type UsbSlotChoice } from "./dacClient";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
-import { PeqEditor } from "./PeqEditor";
+import { PeqEditor, type UsbSlotDrafts } from "./PeqEditor";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { useDacSession } from "./useDacSession";
-import type { ProtocolFamily } from "./types";
+import type { DeviceState, HeadphoneProfile, ProtocolFamily } from "./types";
 
 type ActiveTab = "overview" | "equalizer" | "device" | "settings";
 
@@ -29,6 +33,7 @@ function formatProtocolLabel(p: ProtocolFamily): string {
 }
 
 export function App({ client = tauriDacClient }: AppProps = {}) {
+  const draftStore = useState<UsbSlotDrafts>({});
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const {
     state,
@@ -48,8 +53,116 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
     connect,
     disconnect,
     refresh,
-    applyProfile,
   } = useDacSession(client);
+
+  const [slotRequest, setSlotRequest] = useState<{
+    profile: HeadphoneProfile; connection: number; unitId: string; target: PeqTarget; automatic?: boolean;
+  } | null>(null);
+  const [applied, setApplied] = useState<{ connection: number; slot: number; name: string } | null>(null);
+  const usbUnit = state.usb_unit;
+  const unitId = usbUnit?.id;
+  const unitName = settings.named_usb_units.find((unit) => unit.id === unitId)?.name
+    ?? (unitId?.startsWith("serial:") ? `BTR17 ${unitId.slice(7)}` : "BTR17");
+  const suggestion = unitId && profiles.find((p) => p.id === settings.usb_profile_suggestion);
+  const slotPicker = slotRequest && slotRequest.connection === usbUnit?.connection
+    && slotRequest.unitId === usbUnit.id && slotRequest.target.generation === state.session_generation
+    && (slotRequest.target.profile_revision == null || slotRequest.target.profile_revision === usbUnit.profile_revision)
+    && slotRequest.target.preset === state.eq_preset ? slotRequest : null;
+
+  useEffect(() => {
+    if (slotRequest && !slotPicker && (state.session_generation ?? 0) >= slotRequest.target.generation) setSlotRequest(null);
+  }, [slotPicker, slotRequest, state.session_generation]);
+
+  useEffect(() => {
+    if (applied && (state.session_generation ?? 0) >= applied.connection
+        && (applied.connection !== usbUnit?.connection || applied.slot !== state.eq_preset)) {
+      setApplied(null);
+    }
+  }, [applied, usbUnit?.connection, state.eq_preset, state.session_generation]);
+
+  function recordAppliedProfile(profile: HeadphoneProfile, next: DeviceState) {
+    if (!next.usb_unit || !isBtr17UserSlot(next.eq_preset)) return;
+    const { connection } = next.usb_unit;
+    const slot = next.eq_preset;
+    setApplied({ connection, slot, name: profile.name });
+    const key = `${connection}/${slot}`;
+    draftStore[1]((prev) => {
+      if (!prev[key]) return prev;
+      const drafts = { ...prev };
+      delete drafts[key];
+      return drafts;
+    });
+  }
+
+  const handleProfileFeedback = useEffectEvent((event: ProfileFeedback) => {
+    setSlotRequest(null);
+    setError(null);
+    if (event.type === "failed") {
+      setError(event.message);
+    } else if (event.type === "choose_slot") {
+      setSlotRequest({ profile: event.profile, connection: event.connection, unitId: event.unit_id, target: event.target });
+    } else {
+      const next = event.state;
+      setState((current) => {
+        if (next.usb_unit && current.usb_unit?.connection === next.usb_unit.connection
+            && (current.session_generation ?? 0) <= (next.session_generation ?? 0)
+            && (current.usb_unit.profile_revision ?? 0) < (next.usb_unit.profile_revision ?? 0)) return next;
+        return current;
+      });
+      recordAppliedProfile(event.profile, next);
+    }
+  });
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    async function readFeedback() {
+      try {
+        const events = await client.takeProfileFeedback();
+        if (active) events.forEach(handleProfileFeedback);
+      } catch (error) {
+        if (active) setError(String(error));
+      }
+    }
+    void client.onProfileFeedback(readFeedback).then((stop) => {
+      if (!active) return stop();
+      unlisten = stop;
+      // A native request may have reopened the window before it began listening.
+      void readFeedback();
+    }).catch((error) => { if (active) setError(String(error)); });
+    return () => { active = false; unlisten?.(); };
+  }, [client, setError]);
+
+  async function applyProfile(profile: HeadphoneProfile, target: PeqTarget, choice?: UsbSlotChoice) {
+    const next = await client.applyProfile(profile, target, choice);
+    setState((current) => (current.session_generation ?? 0) <= (next.session_generation ?? 0) ? next : current);
+    recordAppliedProfile(profile, next);
+  }
+
+  async function requestProfile(profile: HeadphoneProfile, target: PeqTarget = {
+    generation: state.session_generation ?? 0, preset: state.eq_preset, profile_revision: usbUnit?.profile_revision,
+  }) {
+    if (usbUnit) {
+      if (!usbUnit.id) throw new Error("Choose the connected BTR17 before applying a headphone profile.");
+      if (settings.usb_profile_slots[usbUnit.id]?.[profile.id] === undefined) {
+        if (state.eq_enabled === false) throw new Error("Enable EQ on the BTR17 and retry.");
+        setSlotRequest({ profile, connection: usbUnit.connection, unitId: usbUnit.id, target });
+        return;
+      }
+    }
+    await applyProfile(profile, target);
+  }
+
+  function configureAutomaticUsbProfile(profileId: string | null, confirmSlot = false) {
+    if (!usbUnit || !unitId) return;
+    const profile = profileId && profiles.find((p) => p.id === profileId);
+    if (profile && (confirmSlot || settings.usb_profile_slots[unitId]?.[profile.id] === undefined)) {
+      setSlotRequest({ profile, connection: usbUnit.connection, unitId, automatic: true,
+        target: { generation: state.session_generation ?? 0, preset: state.eq_preset, profile_revision: usbUnit.profile_revision } });
+    } else {
+      void runCmd(() => client.setAutomaticUsbProfile(usbUnit.connection, unitId, profileId));
+    }
+  }
 
   const caps = state.capabilities;
   const sections = state.display.sections;
@@ -214,9 +327,75 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
 
       <div className="app-body">
         <main className="content-grid">
+          {slotPicker && (
+            <UsbProfileSlotPicker automatic={slotPicker.automatic} profile={slotPicker.profile} profiles={profiles} presets={catalog.eq_presets}
+              unitName={unitName}
+              assignments={settings.usb_profile_slots[slotPicker.unitId] ?? {}}
+              onCancel={() => setSlotRequest(null)}
+              onApply={(slot, previous_profile_id) => {
+                setSlotRequest(null);
+                void runCmd(() => applyProfile(slotPicker.profile, slotPicker.target, {
+                  connection: slotPicker.connection, unit_id: slotPicker.unitId, slot, previous_profile_id,
+                  ...(slotPicker.automatic ? { automatic: true } : {}),
+                }));
+              }} />
+          )}
+          {Object.entries(state.usb_profile_recoveries ?? {}).map(([id, interrupted]) => {
+            const matching = isUsb && usbUnit?.id === id;
+            if (state.connected && !matching) return null;
+            const profile = profiles.find((p) => p.id === interrupted.profile_id);
+            return <UsbProfileRecoveryPanel key={id} interrupted={interrupted}
+              unitName={settings.named_usb_units.find((entry) => entry.id === id)?.name ?? `BTR17 (${id.replace(/^serial:/, "")})`}
+              readback={matching ? state.usb_profile_readback : undefined} presets={catalog.eq_presets}
+              assignedSlot={settings.usb_profile_slots[id]?.[interrupted.profile_id]} disabled={busy}
+              onRead={matching ? refresh : undefined}
+              onReapply={matching && profile ? () => { void runCmd(() => requestProfile(profile)); } : undefined} />;
+          })}
+          {applied && !state.usb_profile_recoveries?.[usbUnit?.id ?? ""] && applied.connection === usbUnit?.connection && applied.slot === state.eq_preset && (
+            <p role="status">Applied {applied.name} to {btr17UserSlotLabel(applied.slot, catalog.eq_presets)}. Active curve verified.</p>
+          )}
+          {isUsb && state.usb_unit && (
+            <UsbUnitPicker key={state.usb_unit.connection} unit={state.usb_unit}
+              automaticProfile={(id) => state.usb_profile_recoveries?.[id] ? undefined : profiles.find((p) => p.id === settings.automatic_usb_profiles[id]
+                && settings.usb_profile_slots[id]?.[p.id] !== undefined)}
+              entries={settings.named_usb_units} busy={busy} onChoose={(connection, choice) => {
+                void runCmd(() => client.chooseUsbUnit(connection, choice), (next) => {
+                  const unit = next.usb_unit;
+                  if (unit?.connection !== connection) return;
+                  const profile = choice.type === "select" && unit.id === choice.id
+                    && profiles.find((entry) => entry.id === choice.profile_id);
+                  const verified = !!profile && !unit.automatic_notice && !next.usb_profile_recoveries?.[choice.id]
+                    && settings.usb_profile_slots[choice.id]?.[profile.id] === next.eq_preset
+                    && (unit.profile_revision ?? 0) > (usbUnit?.profile_revision ?? 0);
+                  if (verified) recordAppliedProfile(profile, next);
+                  setState((current) => {
+                    if (current.usb_unit?.connection !== connection
+                        || (current.usb_unit.profile_revision ?? 0) > (unit.profile_revision ?? 0)) return current;
+                    if (verified && (current.session_generation ?? 0) <= (next.session_generation ?? 0)) return next;
+                    return { ...current, usb_unit: unit };
+                  });
+                });
+              }} />
+          )}
+          {usbUnit?.automatic_notice && <p role="status">{usbUnit.automatic_notice}</p>}
+          {suggestion && (
+            <section className="card">
+              <h2>Automatic USB profile for {unitName}</h2>
+              <p>Your previous USB profile was {suggestion.name}. Choose its USER slot to apply it on this unit.</p>
+              <div className="actions">
+                <button className="btn btn-primary" disabled={busy} onClick={() => configureAutomaticUsbProfile(suggestion.id, true)}>
+                  Set up {suggestion.name} on {unitName}
+                </button>
+                <button className="btn" disabled={busy} onClick={() => configureAutomaticUsbProfile(null)}>Keep automatic profile off</button>
+              </div>
+            </section>
+          )}
           {isUsb && state.ble_companion && (
             <BleCompanionPanel state={state} info={state.ble_companion} client={client}
-              onError={setError} profiles={profiles} applyProfile={applyProfile} />
+              onError={setError} busy={busy} completeProfileSettings={(id) => runCmd(
+                () => client.completeProfileSettings({ generation: state.session_generation ?? 0, preset: state.eq_preset, profile_revision: usbUnit?.profile_revision }, id),
+                setState,
+              )} />
           )}
           {error && (
             <div className="banner-error row">
@@ -429,7 +608,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                           className="btn"
                           disabled={!canControl || busy}
                           title={`Apply ${p.name} (Preamp ${p.master_gain_db.toFixed(1)} dB)`}
-                          onClick={() => void applyProfile(p)}
+                          onClick={() => void runCmd(() => requestProfile(p))}
                         >
                           {p.name}
                         </button>
@@ -489,6 +668,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
           {activeTab === "equalizer" && showPeqTab && (
             <div className="view-stack" role="tabpanel" aria-label="Equalizer">
               <PeqEditor
+                draftStore={draftStore}
                 client={client}
                 state={state}
                 catalog={catalog}
@@ -496,6 +676,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                 busy={busy}
                 onStateChange={setState}
                 onLocalPatch={(updater) => setState(updater)}
+                onApplyProfile={requestProfile}
                 onProfilesChange={setProfiles}
                 onError={setError}
                 runCmd={runCmd}
@@ -633,23 +814,23 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
 
                   <div className="row">
                     <div className="setting-copy">
-                      <span>Auto-Profile on USB</span>
-                      <span className="label">Apply a headphone profile automatically on USB attach</span>
+                      <span>{usbUnit ? `Automatic USB profile for ${unitName}` : "Auto-Profile on other USB DACs"}</span>
+                      <span className="label">{usbUnit
+                        ? unitId ? "Apply the assigned USER slot when this unit connects." : "Choose the connected BTR17 to configure its profile."
+                        : "BTR17 profiles are configured per unit while connected."}</span>
                     </div>
                     <select
-                      aria-label="Auto-Profile on USB"
-                      disabled={busy}
-                      value={settings.auto_profile_usb_id ?? ""}
-                      onChange={(e) =>
-                        updateSetting({ auto_profile_usb_id: e.target.value ? e.target.value : null })
-                      }
+                      aria-label={usbUnit ? "Automatic USB profile" : "Auto-Profile on other USB DACs"}
+                      disabled={busy || Boolean(usbUnit && !unitId)}
+                      value={(usbUnit ? unitId && settings.automatic_usb_profiles[unitId] : settings.auto_profile_usb_id) ?? ""}
+                      onChange={(e) => {
+                        const id = e.target.value || null;
+                        if (usbUnit) configureAutomaticUsbProfile(id);
+                        else updateSetting({ auto_profile_usb_id: id });
+                      }}
                     >
-                      <option value="">None</option>
-                      {profiles.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
+                      <option value="">Off</option>
+                      {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                     </select>
                   </div>
                 </div>

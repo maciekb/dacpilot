@@ -321,6 +321,12 @@ pub const BTR17_EQ_PRESETS: &[EqPresetInfo] = &[
     },
 ];
 
+pub fn btr17_user_slot(id: u8) -> Option<&'static EqPresetInfo> {
+    BTR17_EQ_PRESETS
+        .iter()
+        .find(|preset| preset.custom && preset.id == id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BtCodecBitInfo {
     pub bit: u8,
@@ -424,8 +430,13 @@ pub struct BleWritePrompt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub slot: Option<u8>,
     pub id: String,
     pub name: String,
+    pub gain: Option<GainLevel>,
+    pub dac_filter: Option<u8>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,12 +455,58 @@ impl BleCompanion {
     }
 }
 
+/// Desktop identification of one physical BTR17 USB connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbUnitSession {
+    /// Stable while a BLE companion joins or leaves the same USB connection.
+    pub connection: u64,
+    /// Advances after a verified profile replaces the active curve, including on the same slot.
+    #[serde(default)]
+    pub profile_revision: u64,
+    pub id: Option<String>,
+    pub deferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_notice: Option<String>,
+}
+
+/// An interrupted application awaiting an explicit profile choice for its physical USB unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptedUsbProfile {
+    pub profile_id: String,
+    pub name: String,
+    pub slot: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsbCurveReadback {
+    pub slot: Option<u8>,
+    pub master_gain_db: Option<f32>,
+    pub bands: Vec<PeqBand>,
+}
+
+impl From<&DeviceState> for UsbCurveReadback {
+    fn from(state: &DeviceState) -> Self {
+        Self {
+            slot: state.eq_preset,
+            master_gain_db: state.master_gain_db,
+            bands: state.peq_bands.clone(),
+        }
+    }
+}
+
 /// Device-agnostic snapshot of a connected DAC/AMP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
     /// Desktop Session connection generation, used to invalidate pending PEQ edits.
     #[serde(default)]
     pub session_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_unit: Option<UsbUnitSession>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub usb_profile_recoveries: std::collections::BTreeMap<String, InterruptedUsbProfile>,
+    /// Latest full read from this USB connection following an interrupted application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_profile_readback: Option<UsbCurveReadback>,
     pub connected: bool,
     /// True when the transport disconnected and the displayed fields are the last known values.
     #[serde(default)]

@@ -1306,11 +1306,11 @@ select,
   gap: var(--space-s);
 }
 
-.ble-prompt {
+.confirm-dialog {
   inline-size: min(29rem, calc(100% - 2 * var(--space-l)));
   color: var(--fg);
 }
 
-.ble-prompt::backdrop {
+.confirm-dialog::backdrop {
   background: color-mix(in oklch, oklch(0 0 none) 45%, transparent);
 }

@@ -2,6 +2,10 @@
 
 Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for USB/Bluetooth DAC/AMP hardware (20 registered models across 5 protocol families, live-verified on **FiiO BTR17 FW v1.28**).
 
+## Language
+
+Write technical documentation, GitHub issues, and pull request descriptions in English. User documentation and user interface text may also be written in other languages.
+
 ## Context pointers
 
 - **Protocol spec**: Read `docs/btr17-protocol.md` before adding or editing BLE GAIA v3 commands (`BT_GAIA_V3_4`), USB HID Report `0x07` frames, codec/filter/EQ tables, or onboarding a new FiiO device.

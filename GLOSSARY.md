@@ -53,8 +53,23 @@ An irreversible or disruptive hardware operation (power off, pairing clear, fact
 _Avoid_: Destructive command, admin action
 
 **Headphone Profile**:
-A user-saved preset bundling gain, DAC filter, master gain, and parametric EQ bands for a specific pair of headphones, applicable to a **Device** within its **Capabilities**.
+A locally saved set of gain, DAC filter, master gain, and parametric EQ settings for a specific pair of headphones, applicable to a **Device** within its **Capabilities**.
 _Avoid_: Preset, EQ profile, config
+
+**USER slot**:
+A writable EQ preset on a **Device**, labelled USER1, USER2, and so on in its **Device Catalog**.
+
+**Slot assignment**:
+The user's choice of a **USER slot** for a **Headphone Profile** on a particular **Device**. On BTR17 over USB, each slot can belong to one profile at a time. An unassigned slot can still contain a curve.
+
+**Automatic USB profile**:
+The optional **Headphone Profile** chosen for automatic application when a particular BTR17 connects over USB. It uses that unit's **Slot assignment**.
+
+**Apply profile**:
+Use a **Headphone Profile** for listening. On BTR17 over USB, applying the profile selects its assigned **USER slot** and sets the active EQ curve.
+
+**Save to DAC**:
+An explicit request to store the current EQ settings in the selected **USER slot** for use after the **Device** is disconnected and reconnected.
 
 ### Desktop & Presentation
 

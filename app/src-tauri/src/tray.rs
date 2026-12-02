@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use dacpilot_protocol::{
-    DeviceCapabilities, DeviceCommand, DeviceState, DriverRegistry, GainLevel, TransportKind,
+    DeviceCapabilities, DeviceCommand, DeviceState, DriverRegistry, GainLevel, HeadphoneProfile,
+    TransportKind,
 };
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -13,7 +14,7 @@ use crate::settings::AppSettings;
 pub const TRAY_ID: &str = "dacpilot-tray";
 
 /// Typed menu actions replacing stringly-typed menu IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
     Quit,
@@ -24,6 +25,7 @@ pub enum TrayAction {
     SetGain(GainLevel),
     EqOff,
     SelectEqPreset(u8),
+    ApplyProfile(String),
     SetDacFilter(u8),
     ToggleAutoSwitch,
     ToggleCloseToTray,
@@ -31,7 +33,7 @@ pub enum TrayAction {
 }
 
 impl TrayAction {
-    pub fn menu_id(self) -> String {
+    pub fn menu_id(&self) -> String {
         match self {
             Self::Show => "show".into(),
             Self::Quit => "quit".into(),
@@ -40,12 +42,13 @@ impl TrayAction {
             Self::Connect(ConnectMode::Ble) => "connect:ble".into(),
             Self::Connect(ConnectMode::Usb) => "connect:usb".into(),
             Self::Disconnect => "disconnect".into(),
-            Self::VolumeStep(delta) if delta >= 0 => "vol:up".into(),
+            Self::VolumeStep(delta) if *delta >= 0 => "vol:up".into(),
             Self::VolumeStep(_) => "vol:down".into(),
             Self::SetGain(GainLevel::Low) => "gain:low".into(),
             Self::SetGain(GainLevel::High) => "gain:high".into(),
             Self::EqOff => "eq:off".into(),
             Self::SelectEqPreset(id) => format!("eq:preset:{id}"),
+            Self::ApplyProfile(id) => format!("profile:{id}"),
             Self::SetDacFilter(id) => format!("filter:{id}"),
             Self::ToggleAutoSwitch => "toggle:auto_switch".into(),
             Self::ToggleCloseToTray => "toggle:close_to_tray".into(),
@@ -73,6 +76,8 @@ impl TrayAction {
             _ => {
                 if let Some(s) = id.strip_prefix("eq:preset:") {
                     s.parse::<u8>().ok().map(Self::SelectEqPreset)
+                } else if let Some(id) = id.strip_prefix("profile:") {
+                    Some(Self::ApplyProfile(id.into()))
                 } else if let Some(s) = id.strip_prefix("filter:") {
                     s.parse::<u8>().ok().map(Self::SetDacFilter)
                 } else {
@@ -82,6 +87,8 @@ impl TrayAction {
         }
     }
 }
+
+type ProfileItems = Arc<[(String, String)]>;
 
 /// Structural key that determines when the native tray menu needs a full rebuild.
 /// Routine telemetry updates keep the same key and mutate existing items in-place.
@@ -94,11 +101,13 @@ pub struct TrayLayoutKey {
     pub has_gain: bool,
     pub has_dac_filter: bool,
     pub has_eq: bool,
+    pub has_peq: bool,
+    pub profiles: ProfileItems,
     pub peq_switch_on_device: bool,
 }
 
 impl TrayLayoutKey {
-    pub fn from_state(state: &DeviceState) -> Self {
+    pub fn from_state(state: &DeviceState, profiles: ProfileItems) -> Self {
         if !state.connected {
             return Self {
                 connected: false,
@@ -108,6 +117,8 @@ impl TrayLayoutKey {
                 has_gain: false,
                 has_dac_filter: false,
                 has_eq: false,
+                has_peq: false,
+                profiles: Arc::default(),
                 peq_switch_on_device: false,
             };
         }
@@ -127,6 +138,12 @@ impl TrayLayoutKey {
             has_gain: caps.has_gain,
             has_dac_filter: caps.has_dac_filter,
             has_eq: caps.has_peq || caps.has_eq_switch,
+            has_peq: caps.has_peq,
+            profiles: if caps.has_peq {
+                profiles
+            } else {
+                Arc::default()
+            },
             peq_switch_on_device: caps.peq_switch_on_device,
         }
     }
@@ -196,8 +213,8 @@ pub enum TrayUpdate {
 }
 
 impl TrayModel {
-    pub fn from_state(state: &DeviceState, settings: &AppSettings) -> Self {
-        let layout = TrayLayoutKey::from_state(state);
+    pub fn from_state(state: &DeviceState, settings: &AppSettings, profiles: ProfileItems) -> Self {
+        let layout = TrayLayoutKey::from_state(state, profiles);
         let driver = DriverRegistry::global().resolve_or_default(state.driver_id.as_deref());
 
         let status_text = if state.connected {
@@ -377,20 +394,24 @@ struct TrayHandles {
 /// Owns the native Tauri `Wry` tray handles and applies `TrayModel` diffs cleanly.
 #[derive(Default)]
 pub struct TrayController {
-    handles: Mutex<Option<TrayHandles>>,
+    cache: Mutex<TrayCache>,
+}
+
+#[derive(Default)]
+struct TrayCache {
+    profiles: ProfileItems,
+    handles: Option<TrayHandles>,
 }
 
 impl TrayController {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            handles: Mutex::new(None),
-        })
+        Arc::new(Self::default())
     }
 
     pub fn setup(&self, app: &AppHandle, session: Arc<SessionManager>) -> tauri::Result<()> {
         let initial_state = DeviceState::default();
         let initial_settings = session.settings_snapshot_blocking();
-        let model = TrayModel::from_state(&initial_state, &initial_settings);
+        let model = TrayModel::from_state(&initial_state, &initial_settings, Arc::default());
         let (menu, handles) = build_wry_menu(app, model)?;
 
         let session_for_menu = Arc::clone(&session);
@@ -439,21 +460,45 @@ impl TrayController {
         }
 
         let _ = builder.build(app)?;
-        if let Ok(mut guard) = self.handles.lock() {
-            *guard = Some(handles);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.handles = Some(handles);
         }
         Ok(())
     }
 
+    pub fn set_profiles(&self, app: &AppHandle, profiles: &[HeadphoneProfile]) {
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        let items: ProfileItems = profiles
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        if cache.profiles == items {
+            return;
+        }
+        cache.profiles = items.clone();
+        if let Some(handles) = &cache.handles {
+            if handles.model.layout.has_peq {
+                let mut next_model = handles.model.clone();
+                next_model.layout.profiles = items;
+                Self::apply_model(app, &mut cache.handles, next_model);
+            }
+        }
+    }
+
     pub fn sync(&self, app: &AppHandle, state: &DeviceState, settings: &AppSettings) {
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        let next_model = TrayModel::from_state(state, settings, cache.profiles.clone());
+        Self::apply_model(app, &mut cache.handles, next_model);
+    }
+
+    fn apply_model(app: &AppHandle, guard: &mut Option<TrayHandles>, next_model: TrayModel) {
         let Some(tray) = app.tray_by_id(TRAY_ID) else {
             return;
         };
-        let next_model = TrayModel::from_state(state, settings);
-        let Ok(mut guard) = self.handles.lock() else {
-            return;
-        };
-
         let update = match guard.as_ref() {
             Some(existing) => existing.model.diff(&next_model),
             None => TrayUpdate::Rebuild(next_model.clone()),
@@ -659,6 +704,21 @@ fn build_wry_menu(app: &AppHandle, model: TrayModel) -> tauri::Result<(Menu<Wry>
             menu.append(&eq_menu)?;
         }
 
+        if !model.layout.profiles.is_empty() {
+            let submenu = Submenu::new(app, "Headphone Profiles", true)?;
+            for (id, name) in model.layout.profiles.iter() {
+                let item = MenuItem::with_id(
+                    app,
+                    TrayAction::ApplyProfile(id.clone()).menu_id(),
+                    name,
+                    true,
+                    None::<&str>,
+                )?;
+                submenu.append(&item)?;
+            }
+            menu.append(&submenu)?;
+        }
+
         if !model.dac_filters.is_empty() {
             let filter_menu = Submenu::new(app, "DAC Filter (ESS)", true)?;
             for f in &model.dac_filters {
@@ -779,15 +839,33 @@ fn build_wry_menu(app: &AppHandle, model: TrayModel) -> tauri::Result<(Menu<Wry>
     Ok((menu, handles))
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    } else {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(config) = handle
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|config| config.label == "main")
+            {
+                if let Ok(window) = tauri::WebviewWindowBuilder::from_config(&handle, config)
+                    .and_then(|builder| builder.build())
+                {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+        });
     }
 }
 
-async fn dispatch_tray_action(session: &Arc<SessionManager>, action: TrayAction) {
+pub(crate) async fn dispatch_tray_action(session: &Arc<SessionManager>, action: TrayAction) {
     match action {
         TrayAction::Refresh => {
             let _ = session.refresh_full().await;
@@ -819,6 +897,7 @@ async fn dispatch_tray_action(session: &Arc<SessionManager>, action: TrayAction)
                 .execute_command(DeviceCommand::SetDacFilter { id })
                 .await;
         }
+        TrayAction::ApplyProfile(id) => session.request_native_profile(Some(&id)).await,
         TrayAction::ToggleAutoSwitch => {
             let mut next = session.get_settings().await;
             next.auto_switch = !next.auto_switch;
@@ -867,13 +946,13 @@ mod tests {
     fn telemetry_tick_emits_in_place_patches_without_rebuilding_menu() {
         let settings = AppSettings::default();
         let st1 = ble_btr17_state();
-        let m1 = TrayModel::from_state(&st1, &settings);
+        let m1 = TrayModel::from_state(&st1, &settings, Arc::default());
 
         let mut st2 = st1.clone();
         st2.volume = Some(45);
         st2.battery_percent = Some(79);
         st2.gain = Some(GainLevel::High);
-        let m2 = TrayModel::from_state(&st2, &settings);
+        let m2 = TrayModel::from_state(&st2, &settings, Arc::default());
 
         match m1.diff(&m2) {
             TrayUpdate::Patch(patches) => {
@@ -893,7 +972,7 @@ mod tests {
     #[test]
     fn transport_or_driver_change_triggers_rebuild_and_hides_unsupported_sections() {
         let settings = AppSettings::default();
-        let ble = TrayModel::from_state(&ble_btr17_state(), &settings);
+        let ble = TrayModel::from_state(&ble_btr17_state(), &settings, Arc::default());
 
         let usb_btr17 = DeviceState {
             connected: true,
@@ -905,7 +984,7 @@ mod tests {
             eq_enabled: Some(false),
             ..Default::default()
         };
-        let usb_model = TrayModel::from_state(&usb_btr17, &settings);
+        let usb_model = TrayModel::from_state(&usb_btr17, &settings, Arc::default());
 
         assert!(matches!(ble.diff(&usb_model), TrayUpdate::Rebuild(_)));
         assert!(usb_model.gain_low_checked.is_none());
@@ -921,7 +1000,8 @@ mod tests {
             eq_preset: Some(2),
             ..usb_btr17.clone()
         };
-        let TrayUpdate::Patch(changes) = usb_model.diff(&TrayModel::from_state(&rock, &settings))
+        let TrayUpdate::Patch(changes) =
+            usb_model.diff(&TrayModel::from_state(&rock, &settings, Arc::default()))
         else {
             panic!("a preset change must preserve the open menu");
         };
@@ -942,7 +1022,7 @@ mod tests {
             eq_preset: Some(160),
             ..Default::default()
         };
-        let ka17_model = TrayModel::from_state(&ka17, &settings);
+        let ka17_model = TrayModel::from_state(&ka17, &settings, Arc::default());
         assert!(matches!(
             usb_model.diff(&ka17_model),
             TrayUpdate::Rebuild(_)
@@ -950,6 +1030,33 @@ mod tests {
         assert_eq!(ka17_model.gain_high_checked, Some(true));
         assert!(!ka17_model.dac_filters.is_empty());
         assert_eq!(ka17_model.volume_text.as_deref(), Some("Volume: 30 / 60"));
+    }
+
+    #[test]
+    fn tray_profiles_follow_library_changes_and_remain_stable_on_telemetry() {
+        let settings = AppSettings::default();
+        let state = ble_btr17_state();
+        let items: Arc<[(String, String)]> = Arc::from([("ie".into(), "IE 600".into())]);
+        let model = TrayModel::from_state(&state, &settings, items.clone());
+        assert_eq!(&*model.layout.profiles, &[("ie".into(), "IE 600".into())]);
+        let updated = DeviceState {
+            battery_percent: Some(51),
+            ..state.clone()
+        };
+        assert!(matches!(
+            model.diff(&TrayModel::from_state(&updated, &settings, items.clone())),
+            TrayUpdate::Patch(_)
+        ));
+        assert!(matches!(
+            model.diff(&TrayModel::from_state(&updated, &settings, Arc::default())),
+            TrayUpdate::Rebuild(_)
+        ));
+        assert!(
+            TrayModel::from_state(&DeviceState::default(), &settings, items)
+                .layout
+                .profiles
+                .is_empty()
+        );
     }
 
     #[test]
@@ -969,6 +1076,7 @@ mod tests {
             TrayAction::EqOff,
             TrayAction::SelectEqPreset(160),
             TrayAction::SetDacFilter(3),
+            TrayAction::ApplyProfile("ie:600".into()),
             TrayAction::ToggleAutoSwitch,
             TrayAction::ToggleCloseToTray,
             TrayAction::ToggleAutostart,

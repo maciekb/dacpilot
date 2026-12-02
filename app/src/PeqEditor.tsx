@@ -1,7 +1,8 @@
+import { btr17UserSlotLabel, isBtr17UserSlot } from "./btr17UserSlot";
 import { UsbPresetSelect } from "./UsbPresetSelect";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { downloadTextFile, type DacClient } from "./dacClient";
+import { downloadTextFile, type DacClient, type PeqTarget, type UsbSlotAction, type UsbSlotCurve } from "./dacClient";
 import { PeqWrites } from "./peqWrites";
 import { PeqBandRow } from "./PeqBandRow";
 import {
@@ -22,7 +23,10 @@ import {
   type PeqProfileData,
 } from "./types";
 
+export type UsbSlotDrafts = Record<string, { curve: UsbSlotCurve; deviceCurve?: UsbSlotCurve }>;
+
 interface PeqEditorProps {
+  draftStore: [UsbSlotDrafts, React.Dispatch<React.SetStateAction<UsbSlotDrafts>>];
   client: DacClient;
   state: DeviceState;
   catalog: DeviceCatalog;
@@ -30,6 +34,7 @@ interface PeqEditorProps {
   busy: boolean;
   onStateChange: (next: DeviceState) => void;
   onLocalPatch: (updater: (prev: DeviceState) => DeviceState) => void;
+  onApplyProfile: (profile: HeadphoneProfile, target: PeqTarget) => Promise<void>;
   onProfilesChange: (next: HeadphoneProfile[]) => void;
   onError: (msg: string | null) => void;
   runCmd: <T>(fn: () => Promise<T>, onOk?: (res: T) => void) => Promise<void>;
@@ -52,12 +57,14 @@ function formatFreqTick(f: number): string {
 
 export function PeqEditor({
   client,
+  draftStore: [drafts, setDrafts],
   state,
   catalog,
   profiles,
   busy,
   onStateChange,
   onLocalPatch,
+  onApplyProfile,
   onProfilesChange,
   onError,
   runCmd,
@@ -68,17 +75,31 @@ export function PeqEditor({
   const supportsPeq = caps ? caps.has_peq : true;
   const needsSaveToDac = caps ? caps.peq_needs_save_to_dac : isUsb;
   const activePresetInfo = catalog.eq_presets.find((p) => p.id === state.eq_preset);
+  const firstUserPreset = catalog.eq_presets.find((p) => p.custom);
   const isEditablePreset = activePresetInfo ? activePresetInfo.custom : false;
   const usbOff = isUsb && (caps?.peq_switch_on_device
     ? state.eq_enabled === false
     : state.eq_preset === 0);
-  const canEdit = state.connected && supportsPeq && isEditablePreset && !usbOff;
+  const btr17Usb = isUsb && state.driver_id === "fiio-btr17";
+  const connection = state.usb_unit?.connection ?? state.session_generation ?? 0;
+  const draftKey = `${connection}/${state.eq_preset}`;
+  const slot = state.eq_preset;
+  const slotLabel = slot === null ? "USER slot" : btr17UserSlotLabel(slot, catalog.eq_presets);
+  const draft = btr17Usb ? drafts[draftKey] : undefined;
+  const liveCurve = btr17Usb && isBtr17UserSlot(slot)
+    && state.master_gain_db !== null && state.peq_bands.length === 10
+    ? { slot, master_gain_db: state.master_gain_db, bands: state.peq_bands } : undefined;
+  const slotCurve = draft?.curve ?? liveCurve;
+  const writableSlot = state.connected && supportsPeq && isEditablePreset && !usbOff
+    && (!btr17Usb || (state.eq_enabled === true && !!slotCurve));
+  const canEdit = writableSlot && !draft?.deviceCurve;
+  const [slotNotice, setSlotNotice] = useState<{ key: string; text: string } | null>(null);
 
   const bands = useMemo(
-    () => (state.peq_bands.length > 0 ? state.peq_bands : flatBandsFromCatalog(catalog)),
-    [state.peq_bands, catalog],
+    () => draft?.curve.bands ?? (state.peq_bands.length > 0 ? state.peq_bands : flatBandsFromCatalog(catalog)),
+    [draft, state.peq_bands, catalog],
   );
-  const masterGain = state.master_gain_db ?? 0;
+  const masterGain = draft?.curve.master_gain_db ?? state.master_gain_db ?? 0;
 
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const [showAllBands, setShowAllBands] = useState(false);
@@ -106,12 +127,21 @@ export function PeqEditor({
   });
 
   // Capture a clean Revert snapshot whenever transport or preset changes with loaded bands
-  const snapshotKey = `${state.connected}:${state.driver_id}:${state.transport}:${state.session_generation ?? 0}:${state.eq_preset}`;
+  const profileRevision = state.usb_unit?.profile_revision;
+  const snapshotKey = `${state.connected}:${state.driver_id}:${state.transport}:${state.session_generation ?? 0}:${state.eq_preset}:${profileRevision ?? 0}`;
   const target = useMemo(() => ({
     generation: state.session_generation ?? 0,
     preset: state.eq_preset,
-  }), [state.session_generation, state.eq_preset]);
-  const execute = (command: DeviceCommand) => client.executeCommand(command, target);
+    profile_revision: profileRevision,
+  }), [state.session_generation, state.eq_preset, profileRevision]);
+  const execute = async (command: DeviceCommand) => {
+    const next = await client.executeCommand(command, target);
+    if (btr17Usb && slot !== null && command.type === "apply_peq_bands" && next.eq_preset === slot
+        && next.peq_bands.length === 10 && next.master_gain_db !== null) {
+      rememberDraft({ slot, master_gain_db: next.master_gain_db, bands: next.peq_bands });
+    }
+    return next;
+  };
   const writes = useMemo(
     () => new PeqWrites((edit) => client.executeCommand(edit, target), onStateChange, onError),
     [client, onStateChange, onError, snapshotKey, target],
@@ -150,7 +180,41 @@ export function PeqEditor({
     if (ioMenuRef.current) ioMenuRef.current.open = false;
   }
 
+  function rememberDraft(curve: UsbSlotCurve) {
+    setSlotNotice(null);
+    setDrafts((prev) => ({ ...prev, [draftKey]: { curve } }));
+  }
+
+  function forgetDraft(key: string) {
+    setDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }
+
+  function editSlot(action: UsbSlotAction) {
+    if (!slotCurve) return;
+    if (action === "save") rememberDraft(slotCurve);
+    void runCmd(() => writes.perform(async () => {
+      const result = await client.editUsbSlot(slotCurve, action, target);
+      if (result.status === "curve_changed") {
+        setDrafts((prev) => ({ ...prev, [draftKey]: { curve: slotCurve, deviceCurve: result.curve } }));
+      } else {
+        if (result.status === "reapplied") {
+          rememberDraft(slotCurve);
+        } else {
+          forgetDraft(draftKey);
+        }
+        setSlotNotice({ key: draftKey, text: result.status === "save_sent"
+          ? `Active curve verified. Save sent to ${slotLabel}. Persistence unconfirmed.`
+          : `Draft reapplied to ${slotLabel}. Active curve verified.` });
+      }
+    }));
+  }
+
   function scheduleBandWrite(updated: PeqBand) {
+    if (slotCurve) rememberDraft({ ...slotCurve, bands: bands.map((b) => b.index === updated.index ? updated : b) });
     onLocalPatch((prev) => ({
       ...prev,
       peq_bands:
@@ -163,6 +227,7 @@ export function PeqEditor({
 
   function scheduleMasterGainWrite(gainDb: number) {
     const rounded = Math.round(Math.min(Math.max(gainDb, -24), 12) * 10) / 10;
+    if (slotCurve) rememberDraft({ ...slotCurve, master_gain_db: rounded });
     onLocalPatch((prev) => ({ ...prev, master_gain_db: rounded }));
     writes.edit({ type: "set_master_gain", gain_db: rounded });
   }
@@ -369,7 +434,7 @@ export function PeqEditor({
               <select
                 aria-label="Bluetooth EQ Preset"
                 disabled={busy}
-                value={state.eq_preset ?? 160}
+                value={state.eq_preset ?? firstUserPreset?.id ?? ""}
                 onChange={(e) => {
                   const id = Number(e.currentTarget.value);
                   void runPeqAction(() => execute({ type: "set_eq_preset", id }));
@@ -510,16 +575,43 @@ export function PeqEditor({
             {needsSaveToDac && (
               <button
                 className="btn btn-primary btn-sm"
-                disabled={!canEdit || busy}
-                onClick={() =>
-                  runPeqAction(() => execute({ type: "save_usb_peq" }))
-                }
+                disabled={!canEdit || busy || !!draft?.deviceCurve}
+                onClick={() => btr17Usb
+                  ? editSlot("save")
+                  : runPeqAction(() => execute({ type: "save_usb_peq" }))}
               >
-                Save to DAC
+                {btr17Usb && isEditablePreset ? `Save to ${slotLabel}` : "Save to DAC"}
               </button>
             )}
           </div>
         </div>
+
+        {slotNotice?.key === draftKey && <p role="status">{slotNotice.text}</p>}
+        {btr17Usb && draft?.deviceCurve && !usbOff && (
+          <div className="readonly-bar">
+            <span>The active curve in {slotLabel} differs from your draft.</span>
+            <button className="btn btn-sm" disabled={busy} onClick={() => {
+              const current = draft.deviceCurve!;
+              rememberDraft(current);
+              onLocalPatch((prev) => ({ ...prev, peq_bands: current.bands, master_gain_db: current.master_gain_db }));
+            }}>Load device curve</button>
+            <button className="btn btn-sm" disabled={busy || !writableSlot} onClick={() => editSlot("reapply")}>Reapply draft</button>
+          </div>
+        )}
+        {btr17Usb && Object.entries(drafts).filter(([key]) => key.startsWith(`${connection}/`) && (key !== draftKey || usbOff))
+          .map(([key, saved]) => <p className="muted-note" key={key}>Draft retained for {btr17UserSlotLabel(saved.curve.slot, catalog.eq_presets)}. Return to that slot with EQ enabled to continue.</p>)}
+
+        {Object.entries(drafts).filter(([key]) => !key.startsWith(`${connection}/`)).map(([key, { curve }]) => (
+          <div className="readonly-bar" key={key}>
+            <span>Draft from a previous USB connection</span>
+            <button className="btn btn-sm" disabled={busy} onClick={() => void runCmd(async () => {
+              const name = `${btr17UserSlotLabel(curve.slot, catalog.eq_presets)} draft`;
+              const json = await client.exportPeqJson({ name, preamp_db: curve.master_gain_db, bands: curve.bands });
+              downloadTextFile(`${name}.json`, json, "application/json;charset=utf-8");
+            })}>Export {btr17UserSlotLabel(curve.slot, catalog.eq_presets)} draft</button>
+            <button className="btn btn-sm" disabled={busy} onClick={() => forgetDraft(key)}>Discard draft</button>
+          </div>
+        ))}
 
         {!state.connected ? (
           <p className="muted-note">
@@ -537,21 +629,21 @@ export function PeqEditor({
               <div className="readonly-bar">
                 <span className="label">
                   <strong>{activePresetInfo?.label ?? "Current preset"}</strong> is read-only. Select a
-                  USER1–USER10 slot to edit PEQ bands.
+                  USER slot to edit PEQ bands.
                 </span>
                 <button
                   className="btn btn-sm"
-                  disabled={busy}
-                  onClick={() =>
+                  disabled={busy || !firstUserPreset}
+                  onClick={() => firstUserPreset &&
                     runPeqAction(async () => {
                       if (isBle && !state.eq_enabled) {
                         await execute({ type: "set_eq_enabled", enabled: true });
                       }
-                      return execute({ type: "set_eq_preset", id: 160 });
+                      return execute({ type: "set_eq_preset", id: firstUserPreset.id });
                     })
                   }
                 >
-                  Switch to USER1
+                  Switch to {firstUserPreset?.label ?? "USER slot"}
                 </button>
               </div>
             )}
@@ -729,9 +821,9 @@ export function PeqEditor({
               <div key={p.id} className="profile-chip">
                 <button
                   className="btn"
-                  disabled={!canEdit || busy}
+                  disabled={busy || (state.usb_unit ? !state.connected : !canEdit)}
                   title={`Apply ${p.name} (Preamp ${p.master_gain_db.toFixed(1)} dB)`}
-                  onClick={() => runPeqAction(() => client.applyProfile(p, target))}
+                  onClick={() => void runCmd(() => writes.perform(() => onApplyProfile(p, target)))}
                 >
                   {p.name}
                 </button>

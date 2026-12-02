@@ -1,8 +1,15 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedUsbUnit {
+    pub id: String,
+    pub name: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -25,6 +32,16 @@ pub struct AppSettings {
     pub auto_profile_ble_id: Option<String>,
     /// Optional saved headphone profile ID to auto-apply when switching to USB HID.
     pub auto_profile_usb_id: Option<String>,
+    /// One-time suggestion imported from the former USB-wide preference.
+    pub usb_profile_suggestion: Option<String>,
+    /// Physical BTR17 unit ID -> assigned automatic profile.
+    pub automatic_usb_profiles: BTreeMap<String, String>,
+    /// Physical unit ID -> portable profile ID -> writable USER preset ID.
+    pub usb_profile_slots: BTreeMap<String, BTreeMap<String, u8>>,
+    /// Write-ahead record for a USB profile whose active curve has not been verified.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub usb_profile_recoveries: BTreeMap<String, dacpilot_protocol::InterruptedUsbProfile>,
+    pub named_usb_units: Vec<NamedUsbUnit>,
     /// Enable raw TX/RX Protocol Inspector capture (off by default).
     pub protocol_inspector_enabled: bool,
 }
@@ -42,8 +59,40 @@ impl Default for AppSettings {
             shortcut_cycle_profile: "CmdOrCtrl+Shift+E".into(),
             auto_profile_ble_id: None,
             auto_profile_usb_id: None,
+            usb_profile_suggestion: None,
+            automatic_usb_profiles: BTreeMap::new(),
+            usb_profile_slots: BTreeMap::new(),
+            usb_profile_recoveries: BTreeMap::new(),
+            named_usb_units: Vec::new(),
             protocol_inspector_enabled: false,
         }
+    }
+}
+
+impl AppSettings {
+    pub fn from_json(raw: &str) -> serde_json::Result<Self> {
+        let json = serde_json::from_str::<serde_json::Value>(raw)?;
+        let legacy = json.get("usb_profile_suggestion").is_none();
+        let mut settings: Self = serde_json::from_value(json)?;
+        if legacy {
+            settings
+                .usb_profile_suggestion
+                .clone_from(&settings.auto_profile_usb_id);
+        }
+        Ok(settings)
+    }
+
+    pub fn automatic_usb_profile(&self, unit_id: &str) -> Option<&str> {
+        let id = self.automatic_usb_profiles.get(unit_id)?;
+        self.assigned_slot(unit_id, id).map(|_| id.as_str())
+    }
+
+    pub fn assigned_slot(&self, unit_id: &str, profile_id: &str) -> Option<u8> {
+        self.usb_profile_slots
+            .get(unit_id)?
+            .get(profile_id)
+            .copied()
+            .filter(|slot| dacpilot_protocol::device::btr17_user_slot(*slot).is_some())
     }
 }
 
@@ -57,7 +106,7 @@ fn settings_path(app: &AppHandle) -> Option<PathBuf> {
 pub fn load_settings(app: &AppHandle) -> AppSettings {
     let mut settings = settings_path(app)
         .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .and_then(|raw| AppSettings::from_json(&raw).ok())
         .unwrap_or_default();
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -71,16 +120,15 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
     settings
 }
 
-pub fn save_settings(app: &AppHandle, settings: &AppSettings) {
-    let Some(path) = settings_path(app) else {
-        return;
-    };
+pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path(app).ok_or("Unable to resolve app config directory")?;
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(path, json);
-    }
+    let json = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+    let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&pending, json).map_err(|error| error.to_string())?;
+    fs::rename(&pending, path).map_err(|error| error.to_string())
 }
 
 pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {

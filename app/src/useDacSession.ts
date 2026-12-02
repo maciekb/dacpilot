@@ -33,7 +33,6 @@ export interface DacSession {
   connect: (mode: ConnectMode) => Promise<void>;
   disconnect: () => Promise<void>;
   refresh: () => Promise<void>;
-  applyProfile: (profile: HeadphoneProfile) => Promise<void>;
 }
 
 /**
@@ -123,13 +122,9 @@ export function useDacSession(client: DacClient): DacSession {
 
   const updateSetting = useCallback(
     (patch: Partial<AppSettings>) => {
-      setSettings((prev) => {
-        const next = { ...prev, ...patch };
-        void runCmd(() => client.setAppSettings(next), setSettings);
-        return next;
-      });
+      void runCmd(() => client.setAppSettings({ ...settings, ...patch }), setSettings);
     },
-    [client, runCmd],
+    [client, runCmd, settings],
   );
 
   const connect = useCallback(
@@ -144,11 +139,6 @@ export function useDacSession(client: DacClient): DacSession {
 
   const refresh = useCallback(
     () => runCmd(() => client.refreshState(), setState),
-    [client, runCmd],
-  );
-
-  const applyProfile = useCallback(
-    (profile: HeadphoneProfile) => runCmd(() => client.applyProfile(profile), setState),
     [client, runCmd],
   );
 
@@ -171,6 +161,5 @@ export function useDacSession(client: DacClient): DacSession {
     connect,
     disconnect,
     refresh,
-    applyProfile,
   };
 }
