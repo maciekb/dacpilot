@@ -103,6 +103,15 @@ impl DeviceConnection for ActiveTransportConnection {
         })
     }
 
+    fn active_usb_preset(&self) -> BoxFuture<'_, Result<u8, String>> {
+        Box::pin(async move {
+            let ActiveTransport::Usb(usb) = &self.0 else {
+                return Err("Connect the BTR17 over USB.".into());
+            };
+            usb.active_preset().map_err(|e| e.to_string())
+        })
+    }
+
     fn check_user_slot(&self, slot: u8) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let ActiveTransport::Usb(usb) = &self.0 else {

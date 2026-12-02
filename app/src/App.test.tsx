@@ -429,6 +429,34 @@ describe("App over DacClient seam", () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it.each(["applied", "skipped", "unchanged", "failed"])("keeps the correct USER1 draft when identification is %s", async (outcome) => {
+    const bands = makeTestCatalog().default_flat_bands;
+    const client = new FakeDacClient({
+      ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17", transport: "usb_hid",
+      capabilities: makeUsbCapabilities(), session_generation: 1, eq_preset: 160, eq_enabled: true,
+      peq_bands: bands, master_gain_db: 0,
+      display: { ...EMPTY_STATE.display, sections: { ...EMPTY_STATE.display.sections, peq_tab: true } },
+      usb_unit: { connection: 1, id: null, deferred: true, profile_revision: 3 },
+    });
+    client.settings = { ...client.settings, named_usb_units: [{ id: "local:1", name: "Home BTR17" }],
+      usb_profile_slots: { "local:1": { ie: 160 } }, automatic_usb_profiles: { "local:1": "ie" } };
+    client.profiles = [{ id: "ie", name: "IE 600", master_gain_db: -2, bands, gain: null, dac_filter: null }];
+    client.chooseUsbUnit.mockImplementation(async () => {
+      if (outcome === "failed") throw Error("USB read failed");
+      return { ...client.state, master_gain_db: outcome === "applied" ? -2 : 0,
+        usb_unit: { connection: 1, id: "local:1", deferred: false, profile_revision: outcome === "applied" ? 4 : 3,
+          automatic_notice: outcome === "skipped" ? "Skipped" : undefined } };
+    });
+    render(<App client={client} />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Equalizer" }));
+    const preamp = screen.getByLabelText("Master Gain Preamp") as HTMLInputElement;
+    fireEvent.change(preamp, { target: { value: "-4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Choose BTR17 unit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use Home BTR17 and apply IE 600" }));
+    await screen.findByText(outcome === "failed" ? /USB read failed/ : "Connected unit: Home BTR17");
+    expect(preamp.value).toBe(outcome === "applied" ? "-2" : "-4");
+  });
+
   it("uses the verified profile curve for subsequent edits and saves in its assigned slot", async () => {
     const bands = makeTestCatalog().default_flat_bands;
     const client = new FakeDacClient({
@@ -459,7 +487,7 @@ describe("App over DacClient seam", () => {
 
   it("offers only the skipped DAC filter when the BLE companion is linked", async () => {
     const peer = { name: "BTR17", id: "ble-one" };
-    const pending = { id: "ie-600", name: "IE 600", gain: null, dac_filter: 0 };
+    const pending = { slot: 162, id: "ie-600", name: "IE 600", gain: null, dac_filter: 0 };
     const initial: DeviceState = {
       ...EMPTY_STATE, connected: true, transport: "usb_hid", session_generation: 9,
       driver_id: "fiio-btr17", eq_preset: 162, capabilities: makeBleCapabilities(),

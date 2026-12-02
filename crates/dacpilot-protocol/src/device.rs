@@ -321,6 +321,12 @@ pub const BTR17_EQ_PRESETS: &[EqPresetInfo] = &[
     },
 ];
 
+pub fn btr17_user_slot(id: u8) -> Option<&'static EqPresetInfo> {
+    BTR17_EQ_PRESETS
+        .iter()
+        .find(|preset| preset.custom && preset.id == id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BtCodecBitInfo {
     pub bit: u8,
@@ -424,6 +430,7 @@ pub struct BleWritePrompt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialProfile {
+    pub slot: Option<u8>,
     pub id: String,
     pub name: String,
     pub gain: Option<GainLevel>,

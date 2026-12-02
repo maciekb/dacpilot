@@ -38,6 +38,9 @@ pub struct AppSettings {
     pub automatic_usb_profiles: BTreeMap<String, String>,
     /// Physical unit ID -> portable profile ID -> writable USER preset ID.
     pub usb_profile_slots: BTreeMap<String, BTreeMap<String, u8>>,
+    /// Write-ahead record for a USB profile whose active curve has not been verified.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub usb_profile_recoveries: BTreeMap<String, dacpilot_protocol::InterruptedUsbProfile>,
     pub named_usb_units: Vec<NamedUsbUnit>,
     /// Enable raw TX/RX Protocol Inspector capture (off by default).
     pub protocol_inspector_enabled: bool,
@@ -59,6 +62,7 @@ impl Default for AppSettings {
             usb_profile_suggestion: None,
             automatic_usb_profiles: BTreeMap::new(),
             usb_profile_slots: BTreeMap::new(),
+            usb_profile_recoveries: BTreeMap::new(),
             named_usb_units: Vec::new(),
             protocol_inspector_enabled: false,
         }
@@ -88,7 +92,7 @@ impl AppSettings {
             .get(unit_id)?
             .get(profile_id)
             .copied()
-            .filter(|slot| (0xa0..=0xa9).contains(slot))
+            .filter(|slot| dacpilot_protocol::device::btr17_user_slot(*slot).is_some())
     }
 }
 

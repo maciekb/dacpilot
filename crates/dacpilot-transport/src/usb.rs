@@ -7,10 +7,10 @@ use dacpilot_protocol::codec::{
     usb_peq_detail_plan, PostWriteSync, ProtocolError,
 };
 use dacpilot_protocol::command::{CommandOutcome, DeviceCommand, SyncedPeq};
-use dacpilot_protocol::device::{DeviceState, TransportKind, UsbAudioFormat};
+use dacpilot_protocol::device::{btr17_user_slot, DeviceState, TransportKind, UsbAudioFormat};
 use dacpilot_protocol::driver::{DeviceCapabilities, DeviceDriver, DriverRegistry, ProtocolFamily};
 use dacpilot_protocol::fiio_usb_hid::{
-    decode_input_report, encode_get, encode_save_to_dac, hid_cmd, UsbHidEvent, BTR17_HID_REPORT_ID,
+    decode_exchange_reply, encode_get, encode_save_to_dac, hid_cmd, UsbHidEvent,
     BTR17_HID_REPORT_LEN,
 };
 use dacpilot_protocol::peq::{UsbSlotCurve, BTR17_MAX_PEQ_BANDS};
@@ -232,10 +232,7 @@ impl UsbBtr17Transport {
         if self.driver.id() != "fiio-btr17" {
             return self.is_link_present();
         }
-        matches!(
-            self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 250),
-            Ok(Some(UsbHidEvent::EqPreset(_)))
-        )
+        self.active_preset().is_ok()
     }
 
     pub fn exchange(
@@ -268,37 +265,15 @@ impl UsbBtr17Transport {
         );
         self.link.write_report(report)?;
 
-        // The BTR17 can queue SET echoes and replies for a previous band.
-        let reading_btr17 = report[1] == 0xBB && self.driver.id() == "fiio-btr17";
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
             let n = self.link.read_report_timeout(&mut buf, 60)?;
             if n == 0 {
                 continue;
             }
-            // Skip all-zero dummy/ack reports (`07 00 00 ...`)
-            if buf[0] == BTR17_HID_REPORT_ID && buf[1..n].iter().all(|&b| b == 0) {
-                continue;
-            }
-            let payload = buf[..n]
-                .strip_prefix(&[BTR17_HID_REPORT_ID])
-                .unwrap_or(&buf[..n]);
-            if payload.get(4) != Some(&report[5]) {
-                continue;
-            }
-            if reading_btr17 {
-                let Some(&len) = payload.get(5) else { continue };
-                let end = 6 + usize::from(len);
-                if payload.first() != Some(&0xBB)
-                    || payload.get(end..end + 2) != Some(&[0x00, 0xee])
-                    || (report[5] == hid_cmd::PEQ_BAND
-                        && (payload.get(6) != Some(&report[7])
-                            || payload.get(13).is_none_or(|ty| *ty > 2)))
-                {
-                    continue;
-                }
-            }
-            if let Some(ev) = decode_input_report(payload) {
+            if let Some(ev) =
+                decode_exchange_reply(report, &buf[..n], self.driver.id() == "fiio-btr17")
+            {
                 protocol_tracer().record(
                     TransportKind::UsbHid,
                     dacpilot_protocol::TraceDirection::Rx,
@@ -482,7 +457,7 @@ impl UsbBtr17Transport {
         &self,
         curve: &UsbSlotCurve,
     ) -> Result<UsbSlotCurve, TransportError> {
-        self.validate_user_curve(curve)?;
+        let label = self.validate_user_curve(curve)?;
         let _guard = self
             .io_lock
             .lock()
@@ -502,9 +477,8 @@ impl UsbBtr17Transport {
             .write_and_read_curve_locked(curve)
             .map_err(interrupted)?;
         if !curve.matches(&actual) {
-            return Err(TransportError::Usb(format!(
-                "The curve read back from USER{} differs from the profile.",
-                curve.slot - 159
+            return Err(TransportError::UsbProfileInterrupted(format!(
+                "The curve read back from {label} differs from the profile."
             )));
         }
         Ok(actual)
@@ -516,7 +490,7 @@ impl UsbBtr17Transport {
         curve: &UsbSlotCurve,
         action: UsbSlotAction,
     ) -> Result<UsbSlotResult, TransportError> {
-        self.validate_user_curve(curve)?;
+        let label = self.validate_user_curve(curve)?;
         let _guard = self
             .io_lock
             .lock()
@@ -530,10 +504,7 @@ impl UsbBtr17Transport {
                 // A missing reply (or a SET echo) says nothing about nonvolatile storage.
                 self.exchange_locked(&encode_save_to_dac(curve.slot), 0)
                     .map_err(|error| {
-                        TransportError::Usb(format!(
-                            "Save to USER{} failed: {error}",
-                            curve.slot - 159
-                        ))
+                        TransportError::Usb(format!("Save to {label} failed: {error}"))
                     })?;
                 Ok(UsbSlotResult::SaveSent)
             }
@@ -548,12 +519,15 @@ impl UsbBtr17Transport {
         }
     }
 
-    fn validate_user_curve(&self, curve: &UsbSlotCurve) -> Result<(), TransportError> {
-        if self.driver.id() != "fiio-btr17" || !(0xa0..=0xa9).contains(&curve.slot) {
-            return Err(TransportError::Usb(
-                "Select a writable BTR17 USER slot.".into(),
-            ));
-        }
+    fn user_slot_label(&self, slot: u8) -> Result<&'static str, TransportError> {
+        btr17_user_slot(slot)
+            .filter(|_| self.driver.id() == "fiio-btr17")
+            .map(|preset| preset.label)
+            .ok_or_else(|| TransportError::Usb("Select a writable BTR17 USER slot.".into()))
+    }
+
+    fn validate_user_curve(&self, curve: &UsbSlotCurve) -> Result<&'static str, TransportError> {
+        let label = self.user_slot_label(curve.slot)?;
         if curve.bands.len() != BTR17_MAX_PEQ_BANDS
             || !curve.master_gain_db.is_finite()
             || curve.bands.iter().enumerate().any(|(i, b)| {
@@ -564,7 +538,7 @@ impl UsbBtr17Transport {
                 "The draft must include the preamp and all ten BTR17 bands.".into(),
             ));
         }
-        Ok(())
+        Ok(label)
     }
 
     fn write_peq_command_locked(&self, command: DeviceCommand) -> Result<(), TransportError> {
@@ -598,18 +572,29 @@ impl UsbBtr17Transport {
         self.read_user_preamp_locked(slot).map(|_| ())
     }
 
-    fn check_slot_locked(&self, slot: u8) -> Result<(), TransportError> {
-        if self.driver.id() != "fiio-btr17" || !(0xa0..=0xa9).contains(&slot) {
-            return Err(TransportError::Usb(
-                "Select a writable BTR17 USER slot.".into(),
-            ));
-        }
+    pub fn active_preset(&self) -> Result<u8, TransportError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| TransportError::Usb("USB HID I/O lock poisoned".into()))?;
+        self.active_preset_locked()
+    }
+
+    fn active_preset_locked(&self) -> Result<u8, TransportError> {
         match self.exchange_locked(&encode_get(hid_cmd::EQ_PRESET, &[]), 250)? {
-            Some(UsbHidEvent::EqPreset(active)) if active == slot => Ok(()),
-            _ => Err(TransportError::Usb(format!(
-                "Return to USER{} and retry.",
-                slot - 0x9f
-            ))),
+            Some(UsbHidEvent::EqPreset(active)) => Ok(active),
+            _ => Err(TransportError::Usb(
+                "Could not read the active USB preset.".into(),
+            )),
+        }
+    }
+
+    fn check_slot_locked(&self, slot: u8) -> Result<(), TransportError> {
+        let label = self.user_slot_label(slot)?;
+        if self.active_preset_locked()? == slot {
+            Ok(())
+        } else {
+            Err(TransportError::Usb(format!("Return to {label} and retry.")))
         }
     }
 
@@ -985,6 +970,9 @@ mod tests {
                     assert!(outcome.is_err());
                     assert_eq!(writes.len(), 1);
                 }
+                "band mismatch" => assert!(
+                    matches!(outcome, Err(TransportError::UsbProfileInterrupted(message)) if message.contains("differs from the profile"))
+                ),
                 _ => assert!(outcome.is_err(), "{case}"),
             }
         }

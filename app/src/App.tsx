@@ -352,8 +352,20 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                 && settings.usb_profile_slots[id]?.[p.id] !== undefined)}
               entries={settings.named_usb_units} busy={busy} onChoose={(connection, choice) => {
                 void runCmd(() => client.chooseUsbUnit(connection, choice), (next) => {
-                  setState((current) => current.usb_unit?.connection === connection
-                    ? { ...current, usb_unit: next.usb_unit } : current);
+                  const unit = next.usb_unit;
+                  if (unit?.connection !== connection) return;
+                  const profile = choice.type === "select" && unit.id === choice.id
+                    && profiles.find((entry) => entry.id === choice.profile_id);
+                  const verified = !!profile && !unit.automatic_notice && !next.usb_profile_recoveries?.[choice.id]
+                    && settings.usb_profile_slots[choice.id]?.[profile.id] === next.eq_preset
+                    && (unit.profile_revision ?? 0) > (usbUnit?.profile_revision ?? 0);
+                  if (verified) recordAppliedProfile(profile, next);
+                  setState((current) => {
+                    if (current.usb_unit?.connection !== connection
+                        || (current.usb_unit.profile_revision ?? 0) > (unit.profile_revision ?? 0)) return current;
+                    if (verified && (current.session_generation ?? 0) <= (next.session_generation ?? 0)) return next;
+                    return { ...current, usb_unit: unit };
+                  });
                 });
               }} />
           )}
@@ -373,7 +385,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
           {isUsb && state.ble_companion && (
             <BleCompanionPanel state={state} info={state.ble_companion} client={client}
               onError={setError} busy={busy} completeProfileSettings={(id) => runCmd(
-                () => client.completeProfileSettings({ generation: state.session_generation ?? 0, preset: state.eq_preset }, id),
+                () => client.completeProfileSettings({ generation: state.session_generation ?? 0, preset: state.eq_preset, profile_revision: usbUnit?.profile_revision }, id),
                 setState,
               )} />
           )}

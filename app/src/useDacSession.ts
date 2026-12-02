@@ -122,13 +122,9 @@ export function useDacSession(client: DacClient): DacSession {
 
   const updateSetting = useCallback(
     (patch: Partial<AppSettings>) => {
-      setSettings((prev) => {
-        const next = { ...prev, ...patch };
-        void runCmd(() => client.setAppSettings(next), setSettings);
-        return next;
-      });
+      void runCmd(() => client.setAppSettings({ ...settings, ...patch }), setSettings);
     },
-    [client, runCmd],
+    [client, runCmd, settings],
   );
 
   const connect = useCallback(
