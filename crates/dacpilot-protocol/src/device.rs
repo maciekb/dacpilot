@@ -455,6 +455,31 @@ pub struct UsbUnitSession {
     pub deferred: bool,
 }
 
+/// An interrupted application awaiting an explicit profile choice for its physical USB unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptedUsbProfile {
+    pub profile_id: String,
+    pub name: String,
+    pub slot: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsbCurveReadback {
+    pub slot: Option<u8>,
+    pub master_gain_db: Option<f32>,
+    pub bands: Vec<PeqBand>,
+}
+
+impl From<&DeviceState> for UsbCurveReadback {
+    fn from(state: &DeviceState) -> Self {
+        Self {
+            slot: state.eq_preset,
+            master_gain_db: state.master_gain_db,
+            bands: state.peq_bands.clone(),
+        }
+    }
+}
+
 /// Device-agnostic snapshot of a connected DAC/AMP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
@@ -463,6 +488,11 @@ pub struct DeviceState {
     pub session_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usb_unit: Option<UsbUnitSession>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub usb_profile_recoveries: std::collections::BTreeMap<String, InterruptedUsbProfile>,
+    /// Latest full read from this USB connection following an interrupted application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_profile_readback: Option<UsbCurveReadback>,
     pub connected: bool,
     /// True when the transport disconnected and the displayed fields are the last known values.
     #[serde(default)]

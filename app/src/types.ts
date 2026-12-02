@@ -178,7 +178,21 @@ export interface NamedUsbUnit {
   name: string;
 }
 
+export interface InterruptedUsbProfile {
+  profile_id: string;
+  name: string;
+  slot: number;
+}
+
+export interface UsbCurveReadback {
+  slot: number | null;
+  master_gain_db: number | null;
+  bands: PeqBand[];
+}
+
 export interface DeviceState {
+  usb_profile_recoveries?: Record<string, InterruptedUsbProfile>;
+  usb_profile_readback?: UsbCurveReadback;
   usb_unit?: UsbUnitSession;
   session_generation?: number;
   connected: boolean;

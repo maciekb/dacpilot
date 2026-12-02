@@ -4,15 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dacpilot_protocol::UsbSlotCurve;
 use dacpilot_protocol::{
     BleCandidate, BleCompanion, BleWritePrompt, CommandOutcome, DangerAction, DeviceCapabilities,
     DeviceCommand, DeviceState, GainLevel, HeadphoneProfile, TransportKind, UsbUnitSession,
 };
+use dacpilot_protocol::{InterruptedUsbProfile, UsbCurveReadback, UsbSlotCurve};
 use dacpilot_transport::usb::{UsbSlotAction, UsbSlotResult};
 use dacpilot_transport::{
     protocol_tracer, CompanionScan, CompanionTarget, DeviceIdentity, DeviceWatcher, NowPlayingInfo,
-    WatchEvent,
+    TransportError, WatchEvent,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 
@@ -74,8 +74,12 @@ pub trait DeviceConnection: Send + Sync {
     fn apply_profile_curve<'a>(
         &'a self,
         _curve: &'a UsbSlotCurve,
-    ) -> BoxFuture<'a, Result<UsbSlotCurve, String>> {
-        Box::pin(async { Err("BTR17 USB profile application is unavailable.".into()) })
+    ) -> BoxFuture<'a, Result<UsbSlotCurve, TransportError>> {
+        Box::pin(async {
+            Err(TransportError::Usb(
+                "BTR17 USB profile application is unavailable.".into(),
+            ))
+        })
     }
     fn check_user_slot(&self, _slot: u8) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("BTR17 USER slot verification is unavailable.".into()) })
@@ -319,6 +323,9 @@ struct SessionDevice {
     prompt_token: u64,
     link: Option<ActiveLink>,
     state: DeviceState,
+    /// Retain the last full USB observation even if an old write reports its interruption
+    /// after a new connection has already finished reading this unit.
+    last_usb_read: Option<UsbCurveReadback>,
     revision: u64,
     committed_revision: u64,
     battery_revision: u64,
@@ -352,6 +359,20 @@ impl SessionDevice {
                         .map(|identity| format!("serial:{}", identity.serial())),
                     deferred: false,
                 })
+        };
+        if !same_usb {
+            self.last_usb_read = state
+                .usb_unit
+                .as_ref()
+                .map(|_| UsbCurveReadback::from(&state));
+        }
+        state.usb_profile_recoveries = std::mem::take(&mut self.state.usb_profile_recoveries);
+        state.usb_profile_readback = if same_usb {
+            self.state.usb_profile_readback.take()
+        } else if state.usb_unit.is_some() && !state.usb_profile_recoveries.is_empty() {
+            self.last_usb_read.clone()
+        } else {
+            None
         };
         state.ble_companion = link.as_ref().and_then(|next| {
             let target = usb?.companion_target()?;
@@ -409,13 +430,24 @@ impl SessionDevice {
             && stamp.revision >= self.committed_revision
     }
 
-    fn accept_read(&mut self, stamp: ReadStamp, mut next: DeviceState) -> bool {
+    fn accept_read(&mut self, stamp: ReadStamp, mut next: DeviceState, full: bool) -> bool {
         if !self.can_accept_read(stamp) {
             return false;
         }
         self.committed_revision = stamp.revision;
         next.session_generation = stamp.generation;
         next.usb_unit.clone_from(&self.state.usb_unit);
+        next.usb_profile_recoveries
+            .clone_from(&self.state.usb_profile_recoveries);
+        if full && next.usb_unit.is_some() {
+            self.last_usb_read = Some(UsbCurveReadback::from(&next));
+            if !next.usb_profile_recoveries.is_empty() {
+                next.usb_profile_readback.clone_from(&self.last_usb_read);
+            }
+        } else {
+            next.usb_profile_readback
+                .clone_from(&self.state.usb_profile_readback);
+        }
         next.ble_companion.clone_from(&self.state.ble_companion);
         dismiss_settings_after_slot_change(&mut next, self.state.eq_preset);
         if stamp.battery_revision != self.battery_revision || next.battery_percent.is_none() {
@@ -719,7 +751,7 @@ impl SessionManager {
         };
         match link.poll_live(&draft, include_settings).await {
             PollOutcome::Ok(updated) => {
-                if self.device.lock().await.accept_read(stamp, *updated) {
+                if self.device.lock().await.accept_read(stamp, *updated, false) {
                     self.publish_state().await;
                 }
             }
@@ -1139,7 +1171,7 @@ impl SessionManager {
             (usb, stamp)
         };
         if let Ok(snapshot) = usb.read_full_state().await {
-            if self.device.lock().await.accept_read(stamp, snapshot) {
+            if self.device.lock().await.accept_read(stamp, snapshot, true) {
                 self.publish_state().await;
             }
         }
@@ -1272,7 +1304,7 @@ impl SessionManager {
         };
         match link.read_full_state().await {
             Ok(snapshot) => {
-                if self.device.lock().await.accept_read(stamp, snapshot) {
+                if self.device.lock().await.accept_read(stamp, snapshot, true) {
                     Ok(self.publish_state().await)
                 } else {
                     Ok(self.get_state().await)
@@ -1687,19 +1719,79 @@ impl SessionManager {
                 unreachable!()
             };
             let usb = link.usb().ok_or("The BTR17 USB connection changed.")?;
-            if self.device.lock().await.state.session_generation != generation {
-                return Err("The active device changed.".into());
-            }
-            let actual = usb
+            let unit = {
+                let device = self.device.lock().await;
+                if device.state.session_generation != generation {
+                    return Err("The active device changed.".into());
+                }
+                let unit = device
+                    .state
+                    .usb_unit
+                    .as_ref()
+                    .and_then(|unit| unit.id.clone())
+                    .ok_or("Choose the connected BTR17 before applying a headphone profile")?;
+                if automatic && device.state.usb_profile_recoveries.contains_key(&unit) {
+                    return Ok(device.state.clone());
+                }
+                unit
+            };
+            let result = usb
                 .apply_profile_curve(&UsbSlotCurve {
                     slot,
                     master_gain_db: *master_gain_db,
                     bands: bands.clone(),
                 })
-                .await?;
+                .await;
             let mut device = self.device.lock().await;
+            let same_usb = device
+                .link
+                .as_ref()
+                .and_then(ActiveLink::usb)
+                .is_some_and(|active| Arc::ptr_eq(active, usb));
+            let result = match result {
+                Ok(_) if !same_usb => Err(TransportError::UsbProfileInterrupted(
+                    "The USB connection changed.".into(),
+                )),
+                other => other,
+            };
+            let actual = match result {
+                Ok(actual) => actual,
+                Err(error @ TransportError::UsbProfileInterrupted(_)) => {
+                    device.state.usb_profile_recoveries.insert(
+                        unit,
+                        InterruptedUsbProfile {
+                            profile_id: profile.id,
+                            name: profile.name,
+                            slot,
+                        },
+                    );
+                    if same_usb {
+                        device.state.usb_profile_readback = None;
+                        device.state.eq_preset = None;
+                        device.state.eq_enabled = None;
+                        device.state.master_gain_db = None;
+                        device.state.peq_bands.clear();
+                        if let Some(companion) = device.state.ble_companion.as_mut() {
+                            companion.partial_profile = None;
+                        }
+                        device.state.sync_derived();
+                        device.revision += 1;
+                        device.committed_revision = device.revision;
+                    } else if device.state.usb_unit.is_some()
+                        && device.state.usb_profile_readback.is_none()
+                    {
+                        device.state.usb_profile_readback = device.last_usb_read.clone();
+                    }
+                    drop(device);
+                    self.publish_state().await;
+                    return Err(error.to_string());
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            device.state.usb_profile_recoveries.remove(&unit);
+            device.state.usb_profile_readback = None;
             if device.state.session_generation != generation {
-                return Err("The USB connection changed while applying the profile.".into());
+                return Err("The session changed while applying the profile.".into());
             }
             device.state.eq_enabled = Some(true);
             device.state.eq_preset = Some(actual.slot);
@@ -1886,6 +1978,7 @@ mod tests {
     struct FakeConnection {
         identity: Option<DeviceIdentity>,
         read_gate: Option<Arc<ReadGate>>,
+        profile_interruption: Option<Arc<ReadGate>>,
         kind: TransportKind,
         caps: DeviceCapabilities,
         initial: DeviceState,
@@ -1973,18 +2066,39 @@ mod tests {
         fn apply_profile_curve<'a>(
             &'a self,
             curve: &'a UsbSlotCurve,
-        ) -> BoxFuture<'a, Result<UsbSlotCurve, String>> {
+        ) -> BoxFuture<'a, Result<UsbSlotCurve, TransportError>> {
             Box::pin(async move {
                 if self.initial.eq_enabled == Some(false) {
-                    return Err("Enable EQ on the BTR17 and retry.".into());
+                    return Err(TransportError::Usb(
+                        "Enable EQ on the BTR17 and retry.".into(),
+                    ));
                 }
                 self.execute(&DeviceCommand::SetEqPreset { id: curve.slot })
-                    .await?;
+                    .await
+                    .map_err(TransportError::Usb)?;
+                if let Some(gate) = &self.profile_interruption {
+                    self.execute(&DeviceCommand::SetMasterGain {
+                        gain_db: curve.master_gain_db,
+                    })
+                    .await
+                    .map_err(TransportError::Usb)?;
+                    self.execute(&DeviceCommand::SetPeqBand {
+                        band: curve.bands[0].clone(),
+                    })
+                    .await
+                    .map_err(TransportError::Usb)?;
+                    gate.started.notify_one();
+                    gate.resume.notified().await;
+                    return Err(TransportError::UsbProfileInterrupted(
+                        "USB disconnected".into(),
+                    ));
+                }
                 self.execute(&DeviceCommand::ApplyPeqBands {
                     master_gain_db: curve.master_gain_db,
                     bands: curve.bands.clone(),
                 })
-                .await?;
+                .await
+                .map_err(TransportError::Usb)?;
                 Ok(curve.clone())
             })
         }
@@ -2131,6 +2245,7 @@ mod tests {
                 Ok(Box::new(FakeConnection {
                     identity,
                     read_gate: gate,
+                    profile_interruption: None,
                     kind,
                     caps: caps.clone(),
                     initial: DeviceState {
@@ -2506,6 +2621,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_usb_profile_waits_for_explicit_retry_on_the_original_unit() {
+        let profile = HeadphoneProfile {
+            id: "ie".into(),
+            name: "IE 600".into(),
+            master_gain_db: -2.0,
+            bands: default_flat_bands(),
+            gain: None,
+            dac_filter: None,
+        };
+        let gate = Arc::new(ReadGate::default());
+        let writes = Arc::new(StdMutex::new(Vec::new()));
+        let mut partial = default_flat_bands();
+        partial[2].gain_db = 3.5;
+        let capabilities = DeviceCapabilities::btr17_usb();
+        let connections = StdMutex::new(std::collections::VecDeque::from([
+            ("home", Some(gate.clone()), true),
+            ("office", None, true),
+            ("home", None, false),
+            ("home", None, true),
+        ]));
+        let recorder = writes.clone();
+        let connector = FakeConnector::new(move |_| {
+            let (serial, profile_interruption, enabled) =
+                connections.lock().unwrap().pop_front().unwrap();
+            let (bat_tx, _) = broadcast::channel(4);
+            let (disc_tx, disc_rx) = watch::channel(false);
+            Ok(Box::new(FakeConnection {
+                identity: DeviceIdentity::from_serial("fiio-btr17", serial),
+                read_gate: None,
+                profile_interruption,
+                kind: TransportKind::UsbHid,
+                caps: capabilities.clone(),
+                initial: DeviceState {
+                    connected: true,
+                    transport: Some(TransportKind::UsbHid),
+                    driver_id: Some("fiio-btr17".into()),
+                    capabilities: Some(capabilities.clone()),
+                    eq_enabled: Some(enabled),
+                    eq_preset: Some(162),
+                    master_gain_db: enabled.then_some(-2.0),
+                    peq_bands: if enabled { partial.clone() } else { Vec::new() },
+                    ..Default::default()
+                },
+                executed: recorder.clone(),
+                dangers: Arc::default(),
+                bat_tx,
+                _disc_tx: disc_tx,
+                disc_rx,
+                poll_hook: None,
+            }))
+        });
+        let session = SessionManager::new(
+            AppSettings::default(),
+            FakeHost::new(vec![profile.clone()]),
+            connector,
+            test_watcher(),
+            Duration::ZERO,
+        );
+        remember_assignment(&session, "serial:home", "ie", 162).await;
+        let home = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let apply = {
+            let session = session.clone();
+            let profile = profile.clone();
+            tokio::spawn(async move { session.apply_headphone_profile(profile).await })
+        };
+        gate.started.notified().await;
+        session.handle_watch_event(WatchEvent::UsbDetached).await;
+        let office = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        gate.resume.notify_one();
+        let error = apply.await.unwrap().unwrap_err();
+        assert!(
+            error.contains("Some settings may have reached the BTR17"),
+            "{error}"
+        );
+        let current = session.get_state().await;
+        assert_eq!(current.usb_unit, office.usb_unit);
+        assert!(current.usb_profile_recoveries.contains_key("serial:home"));
+        assert!(!current.usb_profile_recoveries.contains_key("serial:office"));
+        let before = writes.lock().unwrap().len();
+        assert_eq!(before, 3);
+
+        session.settings.lock().await.auto_profile_usb_id = Some("ie".into());
+        let off = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        assert!(off.usb_profile_readback.unwrap().bands.is_empty());
+        assert_eq!(writes.lock().unwrap().len(), before);
+        assert!(session
+            .apply_headphone_profile(profile.clone())
+            .await
+            .unwrap_err()
+            .contains("Enable EQ"));
+        assert!(session
+            .assign_and_apply_profile(
+                profile.clone(),
+                Some(PeqTarget {
+                    generation: home.session_generation,
+                    preset: home.eq_preset
+                }),
+                None
+            )
+            .await
+            .is_err());
+        let on = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        let readback = on.usb_profile_readback.unwrap();
+        assert_eq!(
+            (readback.slot, readback.master_gain_db),
+            (Some(162), Some(-2.0))
+        );
+        assert_eq!(readback.bands[2].gain_db, 3.5);
+        assert_eq!(writes.lock().unwrap().len(), before);
+        let retried = session
+            .apply_headphone_profile(profile.clone())
+            .await
+            .unwrap();
+        assert_eq!(retried.eq_preset, Some(162));
+        assert_eq!(retried.peq_bands, profile.bands);
+        assert!(retried.usb_profile_recoveries.is_empty());
+        assert_eq!(writes.lock().unwrap().len(), before + 2);
+    }
+
+    #[tokio::test]
     async fn serial_less_btr17_waits_for_identification_before_applying_profiles() {
         let (session, host, _, usb_commands) = btr17_session(None, None, None);
         let profile = HeadphoneProfile {
@@ -2781,8 +3016,8 @@ mod tests {
         let second = device.begin_read();
         let mut stale = device.state.clone();
         stale.volume = Some(42);
-        assert!(!device.accept_read(second, device.state.clone()));
-        assert!(!device.accept_read(first, stale));
+        assert!(!device.accept_read(second, device.state.clone(), false));
+        assert!(!device.accept_read(first, stale, false));
         assert!(!LinkLoss::Read(first).applies_to(&device));
         assert_eq!(device.state.volume, None);
     }
@@ -2942,6 +3177,7 @@ mod tests {
             Ok(Box::new(FakeConnection {
                 identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
                 read_gate: None,
+                profile_interruption: None,
                 kind: if is_usb {
                     TransportKind::UsbHid
                 } else {
@@ -3042,6 +3278,7 @@ mod tests {
             Ok(Box::new(FakeConnection {
                 identity: None,
                 read_gate: None,
+                profile_interruption: None,
                 kind: TransportKind::UsbHid,
                 caps: caps.clone(),
                 initial: DeviceState {
@@ -3282,6 +3519,7 @@ mod tests {
                 Ok(Box::new(FakeConnection {
                     identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
                     read_gate: None,
+                    profile_interruption: None,
                     kind: TransportKind::UsbHid,
                     caps: caps.clone(),
                     initial: DeviceState {
@@ -3371,6 +3609,7 @@ mod tests {
                 Ok(Box::new(FakeConnection {
                     identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
                     read_gate: None,
+                    profile_interruption: None,
                     kind: TransportKind::UsbHid,
                     caps: caps.clone(),
                     initial: DeviceState {
@@ -3396,6 +3635,7 @@ mod tests {
                 Ok(Box::new(FakeConnection {
                     identity: DeviceIdentity::from_serial("fiio-btr17", "test-btr17-one"),
                     read_gate: None,
+                    profile_interruption: None,
                     kind: TransportKind::Ble,
                     caps: caps.clone(),
                     initial: DeviceState {

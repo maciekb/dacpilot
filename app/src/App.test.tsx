@@ -259,6 +259,35 @@ describe("App over DacClient seam", () => {
     expect(client.commands).toHaveLength(0);
   });
 
+  it("shows only the connected unit's recovery readback and retries explicitly", async () => {
+    const client = new FakeDacClient({
+      ...EMPTY_STATE, connected: true, transport: "usb_hid", driver_id: "fiio-btr17",
+      capabilities: makeUsbCapabilities(), session_generation: 9, eq_preset: 162,
+      usb_unit: { connection: 9, id: "local:2", deferred: false },
+      usb_profile_recoveries: { "local:1": { name: "IE 600", profile_id: "ie", slot: 162 } },
+      usb_profile_readback: { slot: 162, master_gain_db: -1.5, bands: makeTestCatalog().default_flat_bands.slice(0, 3) },
+    });
+    client.settings = { ...DEFAULT_SETTINGS, usb_profile_slots: { "local:1": { ie: 162 } } };
+    client.profiles = [{ id: "ie", name: "IE 600", gain: null, dac_filter: null,
+      master_gain_db: -2, bands: makeTestCatalog().default_flat_bands }];
+    const apply = vi.spyOn(client, "applyProfile");
+    const office = render(<App client={client} />);
+    await screen.findByText("BTR17 identified");
+    expect(screen.queryByText(/application interrupted/i)).toBeNull();
+    office.unmount();
+    client.state.usb_unit = { connection: 9, id: "local:1", deferred: false };
+    render(<App client={client} />);
+    expect(await screen.findByText(/IE 600 application interrupted/i)).toBeTruthy();
+    expect(screen.getByText(/incomplete read.*3 of 10 bands/i)).toBeTruthy();
+    expect(screen.getByText(/Preamp.*-1.5 dB/i)).toBeTruthy();
+    expect(screen.queryByText(/Active curve verified/i)).toBeNull();
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Reapply IE 600 to USER3" }));
+    await waitFor(() => expect(apply).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "ie" }), { generation: 9, preset: 162 }, undefined,
+    ));
+  });
+
   it("adds a named BTR17 and prompts again on USB reconnect", async () => {
     const usb: DeviceState = {
       ...EMPTY_STATE, connected: true, transport: "usb_hid", driver_id: "fiio-btr17",

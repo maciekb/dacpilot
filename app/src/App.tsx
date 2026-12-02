@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { BleCompanionPanel } from "./BleCompanionPanel";
 import { UsbProfileSlotPicker } from "./UsbProfileSlotPicker";
+import { UsbProfileRecoveryPanel } from "./UsbProfileRecoveryPanel";
 import { UsbUnitPicker } from "./UsbUnitPicker";
 import { UsbPresetSelect } from "./UsbPresetSelect";
 import { AdvancedSettings } from "./AdvancedSettings";
@@ -282,7 +283,18 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                 }));
               }} />
           )}
-          {applied && applied.connection === usbUnit?.connection && applied.slot === state.eq_preset && (
+          {Object.entries(state.usb_profile_recoveries ?? {}).map(([id, interrupted]) => {
+            const matching = isUsb && usbUnit?.id === id;
+            if (state.connected && !matching) return null;
+            const profile = profiles.find((p) => p.id === interrupted.profile_id);
+            return <UsbProfileRecoveryPanel key={id} interrupted={interrupted}
+              unitName={settings.named_usb_units.find((entry) => entry.id === id)?.name ?? `BTR17 (${id.replace(/^serial:/, "")})`}
+              readback={matching ? state.usb_profile_readback : undefined} presets={catalog.eq_presets}
+              assignedSlot={settings.usb_profile_slots[id]?.[interrupted.profile_id]} disabled={busy}
+              onRead={matching ? refresh : undefined}
+              onReapply={matching && profile ? () => { void runCmd(() => requestProfile(profile)); } : undefined} />;
+          })}
+          {applied && !state.usb_profile_recoveries?.[usbUnit?.id ?? ""] && applied.connection === usbUnit?.connection && applied.slot === state.eq_preset && (
             <p role="status">Applied {applied.name} to USER{applied.slot - 159}. Active curve verified.</p>
           )}
           {isUsb && state.usb_unit && (

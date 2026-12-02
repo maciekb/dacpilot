@@ -314,8 +314,12 @@ impl UsbBtr17Transport {
     /// On BTR17 the selected slot is readable even when the physical EQ switch is OFF.
     /// An independent DSP read also detects OFF ↔ Jazz without a change of preset ID.
     fn read_usb_peq(&self, st: &mut DeviceState, full: bool) -> Result<(), TransportError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| TransportError::Usb("USB HID I/O lock poisoned".into()))?;
         let Some(UsbHidEvent::EqPreset(preset)) =
-            self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
+            self.exchange_locked(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
         else {
             return Ok(());
         };
@@ -327,13 +331,7 @@ impl UsbBtr17Transport {
             .as_ref()
             .is_some_and(|c| c.peq_switch_on_device);
         let probe = if on_device {
-            let probe = {
-                let _guard = self
-                    .io_lock
-                    .lock()
-                    .map_err(|_| TransportError::Usb("USB HID I/O lock poisoned".into()))?;
-                self.probe_dsp_locked()?
-            };
+            let probe = self.probe_dsp_locked()?;
             st.eq_enabled = Some(probe.is_some());
             if probe.is_none() {
                 st.master_gain_db = None;
@@ -365,13 +363,26 @@ impl UsbBtr17Transport {
                     }
                     _ => {}
                 }
-                if let Some(ev) = self.exchange(&step.report, step.timeout_ms)? {
+                if let Some(ev) = self.exchange_locked(&step.report, step.timeout_ms)? {
                     apply_usb_event(st, ev);
                 }
             }
         }
         if let Some(ev) = probe {
             apply_usb_event(st, ev);
+        }
+        if full && self.driver.id() == "fiio-btr17" {
+            let final_preset =
+                match self.exchange_locked(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)? {
+                    Some(UsbHidEvent::EqPreset(id)) => Some(id),
+                    _ => None,
+                };
+            if final_preset != Some(preset) {
+                st.eq_preset = final_preset;
+                st.eq_enabled = None;
+                st.master_gain_db = None;
+                st.peq_bands.clear();
+            }
         }
         Ok(())
     }
@@ -481,9 +492,15 @@ impl UsbBtr17Transport {
                 "Enable EQ on the BTR17 and retry.".into(),
             ));
         }
-        self.write_peq_command_locked(DeviceCommand::SetEqPreset { id: curve.slot })?;
-        self.read_user_preamp_locked(curve.slot)?;
-        let actual = self.write_and_read_curve_locked(curve)?;
+        let interrupted =
+            |error: TransportError| TransportError::UsbProfileInterrupted(error.to_string());
+        self.write_peq_command_locked(DeviceCommand::SetEqPreset { id: curve.slot })
+            .map_err(interrupted)?;
+        self.read_user_preamp_locked(curve.slot)
+            .map_err(interrupted)?;
+        let actual = self
+            .write_and_read_curve_locked(curve)
+            .map_err(interrupted)?;
         if !curve.matches(&actual) {
             return Err(TransportError::Usb(format!(
                 "The curve read back from USER{} differs from the profile.",
@@ -974,6 +991,37 @@ mod tests {
     }
 
     #[test]
+    fn dropping_usb_after_the_preamp_reports_an_interrupted_application() {
+        let curve = UsbSlotCurve {
+            slot: 162,
+            master_gain_db: -2.0,
+            bands: dacpilot_protocol::peq::default_flat_bands(),
+        };
+        let (mut link, written, _) = FakeUsbRawLink::new(|r| match (r[1], r[5]) {
+            (0xaa, _) => vec![r.to_vec()],
+            (_, hid_cmd::MASTER_GAIN) => vec![usb_rsp(r[5], &[0, 0])],
+            (_, hid_cmd::EQ_PRESET) => vec![usb_rsp(r[5], &[162])],
+            _ => vec![],
+        });
+        link.fail_write = Some(hid_cmd::PEQ_BAND);
+        let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let usb =
+            UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+        let error = usb.apply_profile_curve(&curve).unwrap_err().to_string();
+        let reports = written.lock().unwrap();
+        let writes: Vec<_> = reports
+            .iter()
+            .filter(|r| r[1] == 0xaa)
+            .map(|r| r[5])
+            .collect();
+        assert_eq!(writes, [22, 23]);
+        assert!(
+            error.contains("Some settings may have reached the BTR17"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn reapplying_a_draft_changes_the_active_curve_without_a_persistence_report() {
         let curve = UsbSlotCurve {
             slot: 0xa2,
@@ -1013,6 +1061,35 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r[5] != hid_cmd::SAVE_TO_DAC));
+    }
+
+    #[test]
+    fn reconnect_read_keeps_a_curve_unconfirmed_if_the_preset_changes_mid_read() {
+        let selections = AtomicU8::new(0);
+        let (link, written, _) = FakeUsbRawLink::new(move |r| match r[5] {
+            hid_cmd::BAND_COUNT => vec![usb_rsp(r[5], &[10])],
+            hid_cmd::EQ_PRESET => vec![usb_rsp(
+                r[5],
+                &[if selections.fetch_add(1, Ordering::Relaxed) == 0 {
+                    162
+                } else {
+                    2
+                }],
+            )],
+            hid_cmd::MASTER_GAIN => vec![usb_rsp(r[5], &[0, 0])],
+            hid_cmd::PEQ_BAND => {
+                let b = &dacpilot_protocol::peq::default_flat_bands()[usize::from(r[7])];
+                vec![usb_rsp(r[5], &encode_set_band(b)[7..15])]
+            }
+            _ => vec![],
+        });
+        let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+        let usb =
+            UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+        let actual = usb.read_full_state().unwrap();
+        assert_eq!(actual.eq_preset, Some(2));
+        assert!(actual.master_gain_db.is_none() && actual.peq_bands.is_empty());
+        assert!(written.lock().unwrap().iter().all(|r| r[1] == 0xbb));
     }
 
     #[test]
