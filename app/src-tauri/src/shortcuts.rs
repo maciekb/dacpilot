@@ -42,7 +42,7 @@ pub fn sync_global_shortcuts(
                 if event.state == ShortcutState::Pressed {
                     let st_bg = Arc::clone(&st_prof);
                     tauri::async_runtime::spawn(async move {
-                        let _ = st_bg.cycle_next_profile().await;
+                        st_bg.cycle_next_profile().await;
                     });
                 }
             })

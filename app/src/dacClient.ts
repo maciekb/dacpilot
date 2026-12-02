@@ -28,8 +28,14 @@ export interface UsbSlotChoice {
 
 export interface PeqTarget {
   generation: number;
+  profile_revision?: number | null;
   preset: number | null;
 }
+
+export type ProfileFeedback =
+  | { type: "choose_slot"; profile: HeadphoneProfile; connection: number; unit_id: string; target: PeqTarget }
+  | { type: "applied"; profile: HeadphoneProfile; state: DeviceState }
+  | { type: "failed"; message: string };
 
 export interface UsbSlotCurve {
   slot: number;
@@ -74,6 +80,8 @@ export interface DacClient {
   clearProtocolTrace(): Promise<void>;
   exportProtocolTrace(): Promise<string>;
   inspectDfuBytes(bytes: number[]): Promise<DfuReport>;
+  takeProfileFeedback(): Promise<ProfileFeedback[]>;
+  onProfileFeedback(cb: () => void): Promise<() => void>;
   onDeviceState(cb: (state: DeviceState) => void): Promise<() => void>;
   onAppSettings(cb: (settings: AppSettings) => void): Promise<() => void>;
   onNowPlaying(cb: (info: NowPlayingInfo | null) => void): Promise<() => void>;
@@ -110,6 +118,8 @@ export function createTauriDacClient(): DacClient {
     clearProtocolTrace: () => invoke<void>("clear_protocol_trace"),
     exportProtocolTrace: () => invoke<string>("export_protocol_trace"),
     inspectDfuBytes: (bytes) => invoke<DfuReport>("inspect_dfu_bytes", { bytes }),
+    takeProfileFeedback: () => invoke("take_profile_feedback"),
+    onProfileFeedback: (cb) => listen("profile-feedback", cb),
     onDeviceState: (cb) => listen<DeviceState>("device-state", (e) => cb(e.payload)),
     onAppSettings: (cb) => listen<AppSettings>("app-settings", (e) => cb(e.payload)),
     onNowPlaying: (cb) => listen<NowPlayingInfo | null>("now-playing", (e) => cb(e.payload)),

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 
 import { PeqEditor, type UsbSlotDrafts } from "./PeqEditor";
 import { App } from "./App";
-import type { DacClient, PeqTarget, UsbSlotAction, UsbSlotCurve, UsbSlotResult, UsbUnitChoice } from "./dacClient";
+import type { DacClient, PeqTarget, ProfileFeedback, UsbSlotAction, UsbSlotCurve, UsbSlotResult, UsbUnitChoice } from "./dacClient";
 import {
   DEFAULT_SETTINGS,
   EMPTY_CATALOG,
@@ -213,6 +213,15 @@ class FakeDacClient implements DacClient {
   async inspectDfuBytes(): Promise<never> {
     throw new Error("not used");
   }
+  profileFeedback: ProfileFeedback[] = [];
+  profileListener?: () => void;
+  async onProfileFeedback(listener: () => void) {
+    this.profileListener = listener;
+    return () => { this.profileListener = undefined; };
+  }
+  async takeProfileFeedback() {
+    return this.profileFeedback.splice(0);
+  }
   async onDeviceState() {
     return () => {};
   }
@@ -332,6 +341,41 @@ describe("App over DacClient seam", () => {
     expect(client.commands).toEqual([]);
   });
 
+  it("shows a native profile request in the same slot picker and leaves the playing curve on cancel", async () => {
+    const client = new FakeDacClient({
+      ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17", transport: "usb_hid",
+      capabilities: makeUsbCapabilities(), session_generation: 7, eq_preset: 162, eq_enabled: true,
+      master_gain_db: -2, peq_bands: makeTestCatalog().default_flat_bands,
+      usb_unit: { connection: 7, id: "local:1", deferred: false },
+    });
+    const hd = { id: "hd", name: "HD 6XX", master_gain_db: -4, bands: [], gain: null, dac_filter: null };
+    const ie = { ...hd, id: "ie", name: "IE 600" };
+    client.profiles = [ie, hd];
+    client.settings = { ...client.settings, usb_profile_slots: { "local:1": { ie: 162 } } };
+    client.profileFeedback.push({ type: "applied", profile: ie, state: client.state });
+    const apply = vi.spyOn(client, "applyProfile");
+    render(<App client={client} />);
+    await screen.findByText("Applied IE 600 to USER3. Active curve verified.");
+    act(() => {
+      client.profileFeedback.push({ type: "choose_slot", profile: hd, connection: 7, unit_id: "local:1",
+        target: { generation: 7, preset: 162 } });
+      client.profileListener?.();
+    });
+    await screen.findByRole("dialog", { name: /HD 6XX/ });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("Applied IE 600 to USER3. Active curve verified.")).toBeTruthy();
+    expect(apply).not.toHaveBeenCalled();
+    expect(client.commands).toEqual([]);
+
+    act(() => {
+      client.profileFeedback.push({ type: "failed", message: "Enable EQ on the BTR17 and retry." });
+      client.profileListener?.();
+    });
+    await screen.findByText("Enable EQ on the BTR17 and retry.");
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("uses the verified profile curve for subsequent edits and saves in its assigned slot", async () => {
     const bands = makeTestCatalog().default_flat_bands;
     const client = new FakeDacClient({
@@ -339,11 +383,12 @@ describe("App over DacClient seam", () => {
       capabilities: makeUsbCapabilities(), session_generation: 1, eq_preset: 160, eq_enabled: true,
       peq_bands: bands, master_gain_db: 0,
       display: { ...EMPTY_STATE.display, sections: { ...EMPTY_STATE.display.sections, peq_tab: true } },
-      usb_unit: { connection: 1, id: "local:1", deferred: false },
+      usb_unit: { connection: 1, id: "local:1", deferred: false, profile_revision: 3 },
     });
     client.settings = { ...client.settings, usb_profile_slots: { "local:1": { ie: 160 } } };
     client.profiles = [{ id: "ie", name: "IE 600", master_gain_db: -2, bands, gain: null, dac_filter: null }];
-    vi.spyOn(client, "applyProfile").mockResolvedValue({ ...client.state, master_gain_db: -2 });
+    vi.spyOn(client, "applyProfile").mockResolvedValue({ ...client.state, master_gain_db: -2,
+      usb_unit: { ...client.state.usb_unit!, profile_revision: 4 } });
     const save = vi.spyOn(client, "editUsbSlot");
     render(<App client={client} />);
     fireEvent.click(await screen.findByRole("tab", { name: "Equalizer" }));
@@ -355,7 +400,7 @@ describe("App over DacClient seam", () => {
     expect(save).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
     await waitFor(() => expect(save).toHaveBeenCalledWith(
-      { slot: 160, master_gain_db: -2, bands }, "save", { generation: 1, preset: 160 },
+      { slot: 160, master_gain_db: -2, bands }, "save", { generation: 1, preset: 160, profile_revision: 4 },
     ));
   });
 

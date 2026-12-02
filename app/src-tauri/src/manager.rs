@@ -251,11 +251,14 @@ impl DesktopHost for TauriDesktopHost {
     }
 
     fn show_ble_prompt(&self) {
-        if let Some(window) = self.app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
+        crate::tray::show_main_window(&self.app);
+    }
+
+    fn notify_profile_feedback(&self, needs_attention: bool) {
+        if needs_attention {
+            crate::tray::show_main_window(&self.app);
         }
+        let _ = self.app.emit_to("main", "profile-feedback", ());
     }
 
     fn is_main_window_visible(&self) -> bool {

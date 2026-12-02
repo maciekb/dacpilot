@@ -156,6 +156,13 @@ fn delete_profile(id: String, app: AppHandle) -> Result<Vec<HeadphoneProfile>, S
 }
 
 #[tauri::command]
+async fn take_profile_feedback(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<Vec<session::ProfileFeedback>, String> {
+    Ok(state.take_profile_feedback().await)
+}
+
+#[tauri::command]
 async fn apply_profile(
     profile: HeadphoneProfile,
     target: Option<session::PeqTarget>,
@@ -245,6 +252,8 @@ pub fn run() {
                 init_tauri_session(handle, Arc::clone(&tray_controller))
             });
             app.manage(Arc::clone(&session));
+            app.manage(Arc::clone(&tray_controller));
+            tray_controller.set_profiles(handle, &profiles::load_profiles(handle));
             let _ = tray_controller.setup(handle, Arc::clone(&session));
             let initial_settings = session.settings_snapshot_blocking();
             let _ = shortcuts::sync_global_shortcuts(handle, &session, &initial_settings);
@@ -281,6 +290,7 @@ pub fn run() {
             save_profile,
             delete_profile,
             apply_profile,
+            take_profile_feedback,
             complete_profile_settings,
             get_now_playing,
             get_protocol_trace,

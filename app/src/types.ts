@@ -169,6 +169,7 @@ export interface BleCompanion {
 
 export interface UsbUnitSession {
   connection: number;
+  profile_revision?: number;
   id: string | null;
   deferred: boolean;
 }
