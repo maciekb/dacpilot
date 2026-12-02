@@ -552,11 +552,22 @@ impl DeviceState {
     }
 
     /// Resolve the active EQ preset label via the active driver, honoring transport semantics.
-    /// On USB HID, preset `0` means UAC PEQ OFF; on BLE, preset `0` is the first built-in preset.
     pub fn eq_preset_label(&self) -> Option<&'static str> {
         let id = self.eq_preset?;
-        if self.transport == Some(TransportKind::UsbHid) && id == 0 {
-            return Some("OFF");
+        if self.transport == Some(TransportKind::UsbHid) {
+            if self
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| c.peq_switch_on_device)
+            {
+                match self.eq_enabled {
+                    Some(false) => return Some("OFF"),
+                    None => return None,
+                    Some(true) => {}
+                }
+            } else if id == 0 {
+                return Some("OFF");
+            }
         }
         let driver = DriverRegistry::global().resolve_or_default(self.driver_id.as_deref());
         driver

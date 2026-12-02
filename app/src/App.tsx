@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { BleCompanionPanel } from "./BleCompanionPanel";
+import { UsbPresetSelect } from "./UsbPresetSelect";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { CommitSlider } from "./CommitSlider";
 import { tauriDacClient, type DacClient } from "./dacClient";
@@ -71,8 +72,6 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
     state.connected && state.eq_enabled && activePresetLabel && activePresetLabel !== "OFF"
       ? activePresetLabel
       : null;
-
-  const usbPresets = catalog.eq_presets.filter((p) => p.custom || p.id === 240);
 
   const showPlaybackControls = sections.overview_audio;
   const showQuickDeviceStrip = state.connected && sections.quick_device_strip;
@@ -374,21 +373,12 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                       <div className="row overview-eq-row">
                         <span className="label">USB PEQ Preset</span>
                         <div className="actions">
-                          <select
-                            aria-label="USB PEQ Preset"
-                            disabled={!canControl || busy}
-                            value={state.eq_preset ?? 0}
-                            onChange={(e) =>
-                              void sendCommand({ type: "set_eq_preset", id: Number(e.target.value) })
-                            }
-                          >
-                            <option value={0}>OFF</option>
-                            {usbPresets.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.label}
-                              </option>
-                            ))}
-                          </select>
+                          <UsbPresetSelect
+                            state={state}
+                            catalog={catalog}
+                            disabled={busy}
+                            onSelect={(id) => void sendCommand({ type: "set_eq_preset", id })}
+                          />
                         </div>
                       </div>
                     ) : null}
@@ -405,21 +395,12 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
                   <div className="row wrap-row">
                     <span className="label">USB PEQ Preset</span>
                     <div className="actions">
-                      <select
-                        aria-label="USB PEQ Preset"
+                      <UsbPresetSelect
+                        state={state}
+                        catalog={catalog}
                         disabled={busy}
-                        value={state.eq_preset ?? 0}
-                        onChange={(e) =>
-                          void sendCommand({ type: "set_eq_preset", id: Number(e.target.value) })
-                        }
-                      >
-                        <option value={0}>OFF</option>
-                        {usbPresets.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label}
-                          </option>
-                        ))}
-                      </select>
+                        onSelect={(id) => void sendCommand({ type: "set_eq_preset", id })}
+                      />
                       <button className="btn" onClick={() => setActiveTab("equalizer")}>
                         Open Equalizer →
                       </button>
