@@ -251,6 +251,14 @@ impl DesktopHost for TauriDesktopHost {
         profiles::load_profiles(&self.app)
     }
 
+    fn save_profile(&self, profile: HeadphoneProfile) -> Result<Vec<HeadphoneProfile>, String> {
+        profiles::save_profile(&self.app, profile)
+    }
+
+    fn delete_profile(&self, id: &str) -> Result<Vec<HeadphoneProfile>, String> {
+        profiles::delete_profile(&self.app, id)
+    }
+
     fn show_ble_prompt(&self) {
         if let Some(window) = self.app.get_webview_window("main") {
             let _ = window.show();

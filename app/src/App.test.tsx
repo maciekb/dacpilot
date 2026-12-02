@@ -1,6 +1,6 @@
 import { useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { PeqEditor, type UsbSlotDrafts } from "./PeqEditor";
 import { App } from "./App";
@@ -142,6 +142,7 @@ class FakeDacClient implements DacClient {
     this.state = { ...EMPTY_STATE };
     return this.state;
   }
+  setAutomaticUsbProfile = vi.fn(async () => this.settings);
   chooseUsbUnit = vi.fn(async (connection: number, choice: UsbUnitChoice) => {
     let id = choice.type === "select" ? choice.id : null;
     if (choice.type === "add") {
@@ -267,7 +268,8 @@ describe("App over DacClient seam", () => {
       usb_profile_recoveries: { "local:1": { name: "IE 600", profile_id: "ie", slot: 162 } },
       usb_profile_readback: { slot: 162, master_gain_db: -1.5, bands: makeTestCatalog().default_flat_bands.slice(0, 3) },
     });
-    client.settings = { ...DEFAULT_SETTINGS, usb_profile_slots: { "local:1": { ie: 162 } } };
+    client.settings = { ...DEFAULT_SETTINGS, named_usb_units: [{ id: "local:1", name: "Home" }],
+      automatic_usb_profiles: { "local:1": "ie" }, usb_profile_slots: { "local:1": { ie: 162 } } };
     client.profiles = [{ id: "ie", name: "IE 600", gain: null, dac_filter: null,
       master_gain_db: -2, bands: makeTestCatalog().default_flat_bands }];
     const apply = vi.spyOn(client, "applyProfile");
@@ -275,8 +277,10 @@ describe("App over DacClient seam", () => {
     await screen.findByText("BTR17 identified");
     expect(screen.queryByText(/application interrupted/i)).toBeNull();
     office.unmount();
-    client.state.usb_unit = { connection: 9, id: "local:1", deferred: false };
+    client.state.usb_unit = { connection: 9, id: null, deferred: false };
     render(<App client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Use Home" }));
+    expect(client.chooseUsbUnit).toHaveBeenCalledWith(9, { type: "select", id: "local:1", profile_id: undefined });
     expect(await screen.findByText(/IE 600 application interrupted/i)).toBeTruthy();
     expect(screen.getByText(/incomplete read.*3 of 10 bands/i)).toBeTruthy();
     expect(screen.getByText(/Preamp.*-1.5 dB/i)).toBeTruthy();
@@ -320,6 +324,9 @@ describe("App over DacClient seam", () => {
     client.settings.named_usb_units = [
       { id: "local:1", name: "Home BTR17" }, { id: "local:2", name: "Office BTR17" },
     ];
+    client.settings.automatic_usb_profiles = { "local:2": "hd" };
+    client.settings.usb_profile_slots = { "local:2": { hd: 163 } };
+    client.profiles = [{ id: "hd", name: "HD 6XX", master_gain_db: -2, bands: [], gain: null, dac_filter: null }];
     render(<App client={client} />);
     fireEvent.click(await screen.findByRole("button", { name: "Later" }));
     const reopen = await screen.findByRole("button", { name: "Choose BTR17 unit" });
@@ -327,9 +334,26 @@ describe("App over DacClient seam", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "USB PEQ Preset" }), { target: { value: "2" } });
     await waitFor(() => expect(client.commands).toEqual([{ type: "set_eq_preset", id: 2 }]));
     fireEvent.click(reopen);
-    fireEvent.click(await screen.findByRole("button", { name: "Use Office BTR17" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Use Office BTR17 and apply HD 6XX" }));
     expect(await screen.findByText("Connected unit: Office BTR17")).toBeTruthy();
-    expect(client.chooseUsbUnit).toHaveBeenLastCalledWith(7, { type: "select", id: "local:2" });
+    expect(client.chooseUsbUnit).toHaveBeenLastCalledWith(7, { type: "select", id: "local:2", profile_id: "hd" });
+  });
+
+  it("offers the old USB profile on the chosen unit and asks for its USER slot before applying", async () => {
+    const client = new FakeDacClient({ ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17",
+      transport: "usb_hid", session_generation: 7, eq_preset: 0, eq_enabled: true,
+      capabilities: makeUsbCapabilities(), usb_unit: { connection: 7, id: "local:1", deferred: false } });
+    client.settings = { ...client.settings, named_usb_units: [{ id: "local:1", name: "Home BTR17" }],
+      usb_profile_suggestion: "ie" };
+    client.profiles = [{ id: "ie", name: "IE 600", master_gain_db: -2, bands: [], gain: null, dac_filter: null }];
+    const apply = vi.spyOn(client, "applyProfile");
+    render(<App client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Set up IE 600 on Home BTR17" }));
+    expect(apply).not.toHaveBeenCalled();
+    const dialog = await screen.findByRole("dialog", { name: /IE 600/ });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Set as automatic and apply IE 600 to USER1" }));
+    await waitFor(() => expect(apply).toHaveBeenCalledWith(client.profiles[0],
+      { generation: 7, preset: 0 }, { connection: 7, unit_id: "local:1", slot: 160, previous_profile_id: null, automatic: true }));
   });
 
   it("explains USER slot replacement, cancels without applying, and confirms a named transfer", async () => {

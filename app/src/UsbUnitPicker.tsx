@@ -1,16 +1,17 @@
 import { useState } from "react";
 
 import type { UsbUnitChoice } from "./dacClient";
-import type { NamedUsbUnit, UsbUnitSession } from "./types";
+import type { HeadphoneProfile, NamedUsbUnit, UsbUnitSession } from "./types";
 
 interface Props {
   unit: UsbUnitSession;
   entries: NamedUsbUnit[];
+  automaticProfile: (unitId: string) => HeadphoneProfile | undefined;
   busy: boolean;
   onChoose: (connection: number, choice: UsbUnitChoice) => void;
 }
 
-export function UsbUnitPicker({ unit, entries, busy, onChoose }: Props) {
+export function UsbUnitPicker({ unit, entries, automaticProfile, busy, onChoose }: Props) {
   const [reopened, setReopened] = useState(false);
   const [name, setName] = useState("");
   const selected = entries.find((entry) => entry.id === unit.id);
@@ -35,10 +36,13 @@ export function UsbUnitPicker({ unit, entries, busy, onChoose }: Props) {
         <button type="submit" className="btn btn-sm" disabled={busy || !name.trim()}>Add and use unit</button>
       </form>
       <div className="actions">
-        {entries.map((entry) => (
-          <button key={entry.id} type="button" className="btn btn-sm" disabled={busy}
-            onClick={() => onChoose(unit.connection, { type: "select", id: entry.id })}>Use {entry.name}</button>
-        ))}
+        {entries.map((entry) => {
+          const profile = automaticProfile(entry.id);
+          return <button key={entry.id} type="button" className="btn btn-sm" disabled={busy}
+            onClick={() => onChoose(unit.connection, { type: "select", id: entry.id, profile_id: profile?.id })}>
+            Use {entry.name}{profile && ` and apply ${profile.name}`}
+          </button>;
+        })}
         <button type="button" className="btn btn-ghost btn-sm" disabled={busy}
           onClick={() => { setReopened(false); onChoose(unit.connection, { type: "later" }); }}>Later</button>
       </div>

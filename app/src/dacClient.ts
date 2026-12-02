@@ -17,13 +17,14 @@ import type {
 
 export type ConnectMode = "auto" | "ble" | "usb";
 
-export type UsbUnitChoice = { type: "select"; id: string } | { type: "add"; name: string } | { type: "later" };
+export type UsbUnitChoice = { type: "select"; id: string; profile_id?: string } | { type: "add"; name: string } | { type: "later" };
 
 export interface UsbSlotChoice {
   connection: number;
   unit_id: string;
   slot: number;
   previous_profile_id: string | null;
+  automatic?: boolean;
 }
 
 export interface PeqTarget {
@@ -54,6 +55,7 @@ export interface DacClient {
   connectDevice(mode: ConnectMode): Promise<DeviceState>;
   disconnectDevice(): Promise<DeviceState>;
   refreshState(): Promise<DeviceState>;
+  setAutomaticUsbProfile(connection: number, unitId: string, profileId: string | null): Promise<AppSettings>;
   chooseUsbUnit(connection: number, choice: UsbUnitChoice): Promise<DeviceState>;
   discoverBle(generation: number, selection: string | null): Promise<DeviceState>;
   answerBlePrompt(generation: number, token: number, id: string, allow: boolean): Promise<void>;
@@ -88,6 +90,7 @@ export function createTauriDacClient(): DacClient {
     setAppSettings: (settings) => invoke<AppSettings>("set_app_settings", { settings }),
     connectDevice: (mode) => invoke<DeviceState>("connect_device", { mode }),
     disconnectDevice: () => invoke<DeviceState>("disconnect_device"),
+    setAutomaticUsbProfile: (connection, unitId, profileId) => invoke("set_automatic_usb_profile", { connection, unitId, profileId }),
     chooseUsbUnit: (connection, choice) => invoke("choose_usb_unit", { connection, choice }),
     discoverBle: (generation, selection) => invoke("discover_ble", { generation, selection }),
     answerBlePrompt: (generation, token, id, allow) => invoke("answer_ble_prompt", { generation, token, id, allow }),
