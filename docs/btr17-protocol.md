@@ -3,7 +3,7 @@
 Dokumentacja techniczna transportów i protokołów komunikacyjnych FiiO BTR17 opracowana na podstawie:
 1. Analizy obrazu firmware `BTR17_bt_dfu_v1.28.bin` (SHA-256: `37a7c7780110b71dcb9e51b8e2e26412d5c586adadf26f00a38a469b9e81d79d`, Qualcomm QCC518x / ADK build `2026-03-12`).
 2. Analizy oficjalnej aplikacji `FiiOControl V4.7.2.apk` (`sc_config_default.db` dla `device_type=35`, `v1.28` oraz `SCCommandBuilder` w `libapp.so:0xbb6608`).
-3. Weryfikacji na żywo (100% read-only) na fizycznym urządzeniu **FIIO BTR17** (USB + BLE + SPP).
+3. Odczytów na żywo i prób wyboru presetów USB na fizycznym urządzeniu **FIIO BTR17** (USB + BLE + SPP).
 4. Referencji open-source dla USB HID UAC PEQ (`adithyasource/fiiocontrol-oss/src/libs/devices/fiioBTR17.js`).
 
 > **Uwaga architektoniczna (zweryfikowane na żywo w trybie `PC`):** Fizyczny przełącznik `PC` / `BT` / `PHONE` przełącza tor audio między USB (XMOS UAC 2.0) a Bluetooth Audio (A2DP — w trybie `PC` aktywny kodek to `N/A`), **natomiast kanał sterujący BLE GATT (`BT_GAIA_V3_4`) pozostaje aktywny równolegle z USB!** Dzięki temu w trybie `PC` DacPilot może pracować hybrydowo (**`USB + BLE`**): USB HID obsługuje strumień audio UAC i niezależny **UAC PEQ**, a BLE GATT odczytuje i zapisuje pozostałe parametry urządzenia (głośność, gain, 8 filtrów DAC, bateria, ekran, zasilanie, przyciski).
@@ -175,13 +175,15 @@ SPP Response: [0xFF, 0x03, flags, len]             + [0x00, 0x1D, 0xCD] + [cmd3]
 ## 4. Transport USB — HID Report ID `0x07` (UAC PEQ)
 
 Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raporty 32 B payload + 1 B Report ID (`0x07`).
-*(Zweryfikowane na żywo read-only na BTR17 w trybie PC + zestawione z `sc_config_default.db` dla KA15/QX13 i `fiiocontrol-oss`).*
+*(Odczyty i wybór presetów zweryfikowane na BTR17 w trybie PC, zestawione z `sc_config_default.db` dla KA15/QX13 i `fiiocontrol-oss`).*
 
 > **Ważne zachowanie sprzętowe (seen na żywo):**
 > * macOS udostępnia dwie kolekcje HID dla interfejsu 4. Wybierz `UsagePage=0x01` i `Usage=0x00`. W Linux `hidraw` użyj numeru interfejsu 4, jeśli `UsagePage=0x00`.
 > * Przed/pomiędzy właściwymi odpowiedziami `07 bb 0b ...` BTR17 wysyła puste pakiety `07 00 00 ...` — klient HID musi je pomijać i czytać w pętli aż do właściwej ramki z nagłówkiem `0xBB 0x0B`.
 > * Komendy spoza UAC PEQ (`0x01`–`0x10`, np. głośność, gain, filtr, jasność) zwracają po USB HID puste wartości `0x00` (nie są przekazywane z QCC5181 przez XMOS). Pełna telemetria i sterowanie systemowe działa przez BLE, natomiast USB HID służy do **UAC PEQ**.
-> * Na BTR17 v1.28 odczyt `CMD 26` zwraca `0x00`. DacPilot wyznacza stan PEQ na podstawie `CMD 22`. Wartości `0` (OFF) i `240` (Bypass) oznaczają wyłączone PEQ. Przy presecie `0` pomiń `CMD 21` i `CMD 23`, ponieważ urządzenie na nie wtedy nie odpowiada.
+> * Numer presetu i stan EQ są niezależne. Na FW v1.28 sprawdzono zapis i odczyt `CMD 22` dla wszystkich siedmiu presetów fabrycznych oraz Bypass. Jazz (`0`) zwrócił dla pierwszego pasma 32 Hz / 0 dB i preamp −6 dB, a Rock (`2`) 32 Hz / +3,4 dB i preamp −6 dB. Bypass (`240`) zwrócił płaskie pasmo i preamp 0 dB.
+> * Przy wyłączonym EQ `CMD 22` nadal pozwala odczytać i zmienić wybrany slot. DSP odpowiada na odczyt preampu (`CMD 23`) lub pasma (`CMD 21`) przy włączonym EQ. W stanie OFF oba odczyty podczas próby pozostały bez odpowiedzi. Samo `GET 26 = 0` wystąpiło również przy aktywnym Jazz i Rock.
+> * W próbie `SET 26 [0]` wyłączył EQ i spowodował ponowne zgłoszenie urządzenia USB. Po `SET 26 [1]` DSP nadal nie odpowiadał. Wybranie Jazz w menu urządzenia przywróciło odpowiedzi. DacPilot pozostawia włączanie i wyłączanie EQ w menu BTR17. Aplikacja wybiera presety przez USB HID.
 
 ### Format ramki (payload 32 B po bajcie `0x07`)
 * **GET (odczyt):** `[0xBB, 0x0B, 0x00, 0x00, CMD, LEN, PAYLOAD..., 0x00, 0xEE]` (dopełnione zerami do 32 B)
@@ -190,7 +192,7 @@ Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raport
 | CMD | Kierunek | Payload / Odpowiedź na żywo | Opis |
 |---|---|---|---|
 | `21` (`0x15`) | GET / SET | GET: `[bandIdx]` · SET/RSP: `[bandIdx, gain_i16_BE, freq_u16_BE, q_u16_BE, type]` (`LEN=8`) | Pasma PEQ (`gain = dB*10`, `freq = Hz`, `Q = Q*100`, `type = 0:PK, 1:LSC, 2:HSC`) |
-| `22` (`0x16`) | GET / SET | Zweryfikowane na żywo: `07 bb 0b 00 00 16 01 00 00 ee` → `0x00` | Aktywny preset UAC PEQ. Zakres `160..169` odpowiada slotom `USER1..10`. |
+| `22` (`0x16`) | GET / SET | Zweryfikowane na żywo: `07 bb 0b 00 00 16 01 00 00 ee` → `0x00` | Wybrany preset UAC PEQ. `0..6`: Jazz, Pop, Rock, Dance, R&B, Classic, Hip-Hop. `160..169`: USER1..10. `240`: Bypass. |
 | `23` (`0x17`) | GET / SET | `[gain_hi, gain_lo]` (`LEN=2`, i16 BE = `dB * 10`) | Master Gain UAC PEQ (`-24.0..+12.0 dB`) |
 | `24` (`0x18`) | GET | Zweryfikowane na żywo: `07 bb 0b 00 00 18 01 0a 00 ee` → **`10`** | Liczba pasm UAC PEQ (`0x0A` = 10) |
 | `25` (`0x19`) | SET | `[0xA1]` (`LEN=1`) | Zapis konfiguracji PEQ do pamięci nieulotnej DAC |

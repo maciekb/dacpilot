@@ -47,6 +47,9 @@ pub struct DeviceCapabilities {
     pub has_dac_filter: bool,
     pub has_distortion_comp: bool,
     pub has_eq_switch: bool,
+    /// USB preset selection is independent of the physical EQ switch (BTR17).
+    #[serde(default)]
+    pub peq_switch_on_device: bool,
     pub has_peq: bool,
     pub peq_bands: u8,
     pub peq_needs_save_to_dac: bool,
@@ -100,6 +103,7 @@ impl DeviceCapabilities {
             has_dac_filter: false,
             has_distortion_comp: false,
             has_eq_switch: false,
+            peq_switch_on_device: false,
             has_peq: false,
             peq_bands: 0,
             peq_needs_save_to_dac: false,
@@ -181,8 +185,9 @@ impl DeviceCapabilities {
             has_gain: usb.has_gain || ble.has_gain,
             has_dac_filter: usb.has_dac_filter || ble.has_dac_filter,
             has_distortion_comp: usb.has_distortion_comp || ble.has_distortion_comp,
-            // Active audio path is USB UAC PEQ, so keep USB PEQ semantics (preset 0 = OFF, Save to DAC).
+            // USB owns the active audio path and its PEQ controls.
             has_eq_switch: usb.has_eq_switch,
+            peq_switch_on_device: usb.peq_switch_on_device,
             has_peq: usb.has_peq,
             peq_bands: usb.peq_bands,
             peq_needs_save_to_dac: usb.peq_needs_save_to_dac,
@@ -238,6 +243,7 @@ impl DeviceCapabilities {
             supports_ble: true,
             supports_usb_hid: true,
             has_usb_audio_stream: true,
+            peq_switch_on_device: true,
             has_peq: true,
             peq_bands: 10,
             peq_needs_save_to_dac: true,
@@ -651,7 +657,10 @@ impl DeviceDriver for StaticDeviceDriver {
         match (self.caps_preset, transport) {
             (CapsPreset::Btr17, TransportKind::UsbHid) => DeviceCapabilities::btr17_usb(),
             (CapsPreset::Btr17, _) => DeviceCapabilities::btr17_ble(),
-            (CapsPreset::GaiaV34Portable, TransportKind::UsbHid) => DeviceCapabilities::btr17_usb(),
+            (CapsPreset::GaiaV34Portable, TransportKind::UsbHid) => DeviceCapabilities {
+                peq_switch_on_device: false,
+                ..DeviceCapabilities::btr17_usb()
+            },
             (CapsPreset::GaiaV34Portable, _) => DeviceCapabilities::btr17_ble(),
             (CapsPreset::GaiaV34Desktop, _) => {
                 let mut c = DeviceCapabilities::btr17_ble();

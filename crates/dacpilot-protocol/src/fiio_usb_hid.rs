@@ -17,7 +17,7 @@ pub mod hid_cmd {
 
     // UAC PEQ commands (verified live on BTR17 and shared across FiiO USB HID family)
     pub const PEQ_BAND: u8 = 21; // 0x15
-    pub const EQ_PRESET: u8 = 22; // 0x16 (0=OFF, 160..169=USER1..10, 240=Bypass)
+    pub const EQ_PRESET: u8 = 22; // 0x16 (BTR17: 0..6=factory, 160..169=USER1..10, 240=Bypass)
     pub const MASTER_GAIN: u8 = 23; // 0x17
     pub const BAND_COUNT: u8 = 24; // 0x18 (returns 0x0a = 10 on BTR17)
     pub const SAVE_TO_DAC: u8 = 25; // 0x19

@@ -237,6 +237,10 @@ impl UsbBtr17Transport {
         );
         self.link.write_report(report)?;
 
+        // A delayed SET echo must not confirm a BTR17 preset readback.
+        let reading_btr17_preset = report[1] == 0xBB
+            && report[5] == hid_cmd::EQ_PRESET
+            && self.driver.id() == "fiio-btr17";
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
             let n = self.link.read_report_timeout(&mut buf, 60)?;
@@ -247,7 +251,15 @@ impl UsbBtr17Transport {
             if buf[0] == BTR17_HID_REPORT_ID && buf[1..n].iter().all(|&b| b == 0) {
                 continue;
             }
-            if let Some(ev) = decode_input_report(&buf[..n]) {
+            let payload = buf[..n]
+                .strip_prefix(&[BTR17_HID_REPORT_ID])
+                .unwrap_or(&buf[..n]);
+            if payload.get(4) != Some(&report[5])
+                || (reading_btr17_preset && payload.first() != Some(&0xBB))
+            {
+                continue;
+            }
+            if let Some(ev) = decode_input_report(payload) {
                 protocol_tracer().record(
                     TransportKind::UsbHid,
                     dacpilot_protocol::TraceDirection::Rx,
@@ -260,29 +272,79 @@ impl UsbBtr17Transport {
         Ok(None)
     }
 
-    fn read_peq_details_into(&self, st: &mut DeviceState, band_count: u8) {
-        st.peq_bands.clear();
-        for step in usb_peq_detail_plan(band_count) {
-            if let Ok(Some(ev)) = self.exchange(&step.report, step.timeout_ms) {
-                apply_usb_event(st, ev);
+    /// On BTR17 the selected slot is readable even when the physical EQ switch is OFF.
+    /// An independent DSP read also detects OFF ↔ Jazz without a change of preset ID.
+    fn read_usb_peq(&self, st: &mut DeviceState, full: bool) -> Result<(), TransportError> {
+        let Some(UsbHidEvent::EqPreset(preset)) =
+            self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
+        else {
+            return Ok(());
+        };
+        let changed = st.eq_preset != Some(preset);
+        let previously_enabled = st.eq_enabled;
+        apply_usb_event(st, UsbHidEvent::EqPreset(preset));
+        let on_device = st
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.peq_switch_on_device);
+        let probe = if on_device {
+            // If one request times out, try a different DSP register before reporting OFF.
+            let reply = self.exchange(&encode_get(hid_cmd::MASTER_GAIN, &[]), 120)?;
+            let probe = match reply {
+                Some(gain @ UsbHidEvent::MasterGainDb(_)) => Some(gain),
+                _ => self
+                    .exchange(&encode_get(hid_cmd::PEQ_BAND, &[0]), 120)?
+                    .filter(|ev| matches!(ev, UsbHidEvent::Band(b) if b.index == 0)),
+            };
+            st.eq_enabled = Some(probe.is_some());
+            if probe.is_none() {
+                st.master_gain_db = None;
+                st.peq_bands.clear();
+                return Ok(());
+            }
+            probe
+        } else if preset == 0 {
+            return Ok(());
+        } else {
+            None
+        };
+
+        let count = self.detected_band_count.load(Ordering::Relaxed);
+        if full
+            || changed
+            || previously_enabled != st.eq_enabled
+            || st.peq_bands.len() != usize::from(count)
+        {
+            st.peq_bands.clear();
+            st.master_gain_db = None;
+            for step in usb_peq_detail_plan(count) {
+                match (&probe, step.report[5]) {
+                    (Some(UsbHidEvent::MasterGainDb(_)), hid_cmd::MASTER_GAIN) => continue,
+                    (Some(UsbHidEvent::Band(b)), hid_cmd::PEQ_BAND)
+                        if b.index == step.report[7] =>
+                    {
+                        continue
+                    }
+                    _ => {}
+                }
+                if let Some(ev) = self.exchange(&step.report, step.timeout_ms)? {
+                    apply_usb_event(st, ev);
+                }
             }
         }
+        if let Some(ev) = probe {
+            apply_usb_event(st, ev);
+        }
+        Ok(())
     }
 
     fn reload_usb_peq(&self, caps: &DeviceCapabilities) -> Result<SyncedPeq, TransportError> {
         let mut tmp = DeviceState {
+            capabilities: Some(caps.clone()),
             transport: Some(TransportKind::UsbHid),
             ..Default::default()
         };
-        if let Some(ev @ UsbHidEvent::EqPreset(preset)) =
-            self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
-        {
-            apply_usb_event(&mut tmp, ev);
-            if preset != 0 {
-                let count = caps.peq_bands;
-                self.read_peq_details_into(&mut tmp, count);
-            }
-        }
+        self.read_usb_peq(&mut tmp, true)?;
         Ok(SyncedPeq {
             eq_enabled: tmp.eq_enabled,
             eq_preset: tmp.eq_preset,
@@ -314,26 +376,15 @@ impl UsbBtr17Transport {
         }
 
         if caps.has_peq {
-            let mut band_count = caps.peq_bands.max(1);
             if let Some(UsbHidEvent::BandCount(cnt)) =
                 self.exchange(&encode_get(hid_cmd::BAND_COUNT, &[]), 300)?
             {
                 if (1..=16).contains(&cnt) {
-                    band_count = cnt;
                     self.detected_band_count.store(cnt, Ordering::Relaxed);
                     st.capabilities = Some(self.capabilities());
                 }
             }
-
-            if let Some(ev @ UsbHidEvent::EqPreset(preset)) =
-                self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 300)?
-            {
-                apply_usb_event(&mut st, ev);
-                // BTR17 USB HID quirk: when preset == 0 (OFF), CMD 21 & CMD 23 send no reply.
-                if preset != 0 {
-                    self.read_peq_details_into(&mut st, band_count);
-                }
-            }
+            self.read_usb_peq(&mut st, true)?;
         }
 
         st.sync_derived();
@@ -357,16 +408,7 @@ impl UsbBtr17Transport {
         }
 
         if caps.has_peq {
-            let prev_preset = st.eq_preset;
-            if let Some(ev @ UsbHidEvent::EqPreset(preset)) =
-                self.exchange(&encode_get(hid_cmd::EQ_PRESET, &[]), 250)?
-            {
-                apply_usb_event(st, ev);
-                if prev_preset != Some(preset) && preset != 0 {
-                    let band_count = self.detected_band_count.load(Ordering::Relaxed);
-                    self.read_peq_details_into(st, band_count);
-                }
-            }
+            self.read_usb_peq(st, false)?;
         }
 
         st.usb_audio_format = (self.audio_reader)(self.driver);
@@ -391,7 +433,22 @@ impl UsbBtr17Transport {
             PostWriteSync::None => None,
             PostWriteSync::ReloadPeq { delay_ms } => {
                 self.pace(delay_ms);
-                self.reload_usb_peq(&caps).ok()
+                let readback = self.reload_usb_peq(&caps);
+                match command {
+                    DeviceCommand::SetEqPreset { id } if caps.peq_switch_on_device => {
+                        let synced = readback?;
+                        match synced.eq_preset {
+                            Some(actual) if actual == *id => Some(synced),
+                            Some(actual) => {
+                                return Err(TransportError::Usb(format!(
+                                    "requested preset {id}, device reported {actual}"
+                                )))
+                            }
+                            None => return Err(TransportError::Timeout(hid_cmd::EQ_PRESET.into())),
+                        }
+                    }
+                    _ => readback.ok(),
+                }
             }
         };
 
@@ -479,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn usb_skips_dummy_zero_reports_and_skips_bands_when_preset_zero() {
+    fn btr17_off_probes_gain_and_one_band_after_reading_the_slot() {
         let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
         let (link, written, _) = FakeUsbRawLink::new(|req| {
             let cmd = req[5];
@@ -488,7 +545,10 @@ mod tests {
                     vec![0x07, 0, 0, 0, 0, 0, 0, 0], // dummy all-zero report must be skipped
                     usb_rsp(hid_cmd::BAND_COUNT, &[10]),
                 ],
-                hid_cmd::EQ_PRESET => vec![usb_rsp(hid_cmd::EQ_PRESET, &[0])],
+                hid_cmd::EQ_PRESET => vec![
+                    dacpilot_protocol::fiio_usb_hid::encode_set_eq_preset(2).to_vec(),
+                    usb_rsp(hid_cmd::EQ_PRESET, &[0]),
+                ],
                 _ => vec![],
             }
         });
@@ -501,9 +561,17 @@ mod tests {
         assert!(st.peq_bands.is_empty());
         assert_eq!(st.master_gain_db, None);
 
-        // Must NOT have queried MASTER_GAIN (23) or PEQ_BAND (21) when preset == 0
         let cmds: Vec<u8> = written.lock().unwrap().iter().map(|r| r[5]).collect();
-        assert_eq!(cmds, vec![hid_cmd::BAND_COUNT, hid_cmd::EQ_PRESET]);
+        assert_eq!(
+            cmds,
+            vec![
+                hid_cmd::BAND_COUNT,
+                hid_cmd::EQ_PRESET,
+                hid_cmd::MASTER_GAIN,
+                hid_cmd::PEQ_BAND
+            ]
+        );
+        assert!(usb.execute(&DeviceCommand::SetEqPreset { id: 2 }).is_err());
     }
 
     #[test]
@@ -511,6 +579,8 @@ mod tests {
         let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
         let preset_state = Arc::new(AtomicU8::new(0));
         let preset_for_cb = Arc::clone(&preset_state);
+        let dsp = Arc::new(AtomicBool::new(true));
+        let dsp_for_cb = Arc::clone(&dsp);
 
         let (link, _, present) = FakeUsbRawLink::new(move |req| {
             let cmd = req[5];
@@ -520,6 +590,9 @@ mod tests {
                     hid_cmd::EQ_PRESET,
                     &[preset_for_cb.load(Ordering::Relaxed)],
                 )],
+                hid_cmd::MASTER_GAIN | hid_cmd::PEQ_BAND if !dsp_for_cb.load(Ordering::Relaxed) => {
+                    vec![]
+                }
                 hid_cmd::MASTER_GAIN => {
                     vec![usb_rsp(hid_cmd::MASTER_GAIN, &(-15i16).to_be_bytes())]
                 }
@@ -540,12 +613,30 @@ mod tests {
         let usb =
             UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
 
-        // Initial full state detects 3 bands, preset 0 -> OFF
+        // Jazz uses the first built-in slot and exposes its DSP.
         let mut st = usb.read_full_state().unwrap();
         assert_eq!(st.eq_preset, Some(0));
 
+        assert_eq!(st.eq_enabled, Some(true));
+        assert_eq!(st.eq_preset_label(), Some("Jazz"));
+        assert_eq!(st.peq_bands.len(), 3);
         assert_eq!(usb.capabilities().peq_bands, 3);
         assert_eq!(st.capabilities.as_ref().unwrap().peq_bands, 3);
+
+        // Toggling the DSP can leave the stored slot unchanged.
+        dsp.store(false, Ordering::Relaxed);
+        usb.read_live_telemetry(&mut st).unwrap();
+        assert_eq!(st.eq_preset, Some(0));
+        assert_eq!(st.eq_preset_label(), Some("OFF"));
+        assert!(st.peq_bands.is_empty());
+        assert_eq!(st.master_gain_db, None);
+        preset_state.store(2, Ordering::Relaxed);
+        usb.read_live_telemetry(&mut st).unwrap();
+        assert_eq!(st.eq_preset_label(), Some("OFF"));
+        dsp.store(true, Ordering::Relaxed);
+        usb.read_live_telemetry(&mut st).unwrap();
+        assert_eq!(st.eq_preset_label(), Some("Rock"));
+        assert_eq!(st.peq_bands.len(), 3);
 
         // Hardware preset switches to USER1 (160) -> live poll fetches exact detected 3 bands
         preset_state.store(160, Ordering::Relaxed);

@@ -310,9 +310,10 @@ impl DeviceCommand {
             Self::SetGain { .. } => caps.has_gain,
             Self::SetDacFilter { .. } => caps.has_dac_filter,
             Self::SetDistortionComp { .. } => caps.has_distortion_comp,
-            Self::SetEqEnabled { .. } | Self::SetEqPreset { .. } => {
-                caps.has_eq_switch || caps.has_peq
+            Self::SetEqEnabled { .. } => {
+                caps.has_eq_switch || (caps.has_peq && !caps.peq_switch_on_device)
             }
+            Self::SetEqPreset { .. } => caps.has_eq_switch || caps.has_peq,
             Self::SetPeqBand { .. }
             | Self::SetMasterGain { .. }
             | Self::ApplyPeqBands { .. }
@@ -398,7 +399,12 @@ impl DeviceCommand {
             }
             Self::SetEqPreset { id } => {
                 st.eq_preset = Some(*id);
-                if st.transport == Some(TransportKind::UsbHid) {
+                if st.transport == Some(TransportKind::UsbHid)
+                    && !st
+                        .capabilities
+                        .as_ref()
+                        .is_some_and(|c| c.peq_switch_on_device)
+                {
                     st.eq_enabled = Some(*id != 0 && *id != 240);
                     if *id == 0 {
                         st.master_gain_db = None;
@@ -475,7 +481,14 @@ impl CommandOutcome {
             if let Some(preset) = synced.eq_preset {
                 st.eq_preset = Some(preset);
             }
-            if synced.master_gain_db.is_some() || st.eq_preset == Some(0) {
+            if synced.master_gain_db.is_some()
+                || st.eq_preset == Some(0)
+                || (st
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|c| c.peq_switch_on_device)
+                    && synced.eq_enabled == Some(false))
+            {
                 st.master_gain_db = synced.master_gain_db;
             }
             if let Some(bands) = &synced.peq_bands {
@@ -596,7 +609,7 @@ mod tests {
         assert!(DeviceCommand::SaveUsbPeq.is_supported_by(&usb_caps));
 
         assert!(DeviceCommand::SetEqPreset { id: 160 }.is_supported_by(&usb_caps));
-        assert!(DeviceCommand::SetEqEnabled { enabled: true }.is_supported_by(&usb_caps));
+        assert!(!DeviceCommand::SetEqEnabled { enabled: true }.is_supported_by(&usb_caps));
 
         // BT transmitter (BT11) rejects gain/dac_filter/display, accepts BT codec mask & volume
         let bt11 = DriverRegistry::global().by_id("fiio-bt11").unwrap();

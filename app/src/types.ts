@@ -64,6 +64,7 @@ export interface DeviceCapabilities {
   has_dac_filter: boolean;
   has_distortion_comp: boolean;
   has_eq_switch: boolean;
+  peq_switch_on_device: boolean;
   has_peq: boolean;
   peq_bands: number;
   peq_needs_save_to_dac: boolean;

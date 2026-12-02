@@ -1016,6 +1016,13 @@ pub fn apply_usb_event(st: &mut DeviceState, ev: UsbHidEvent) {
         UsbHidEvent::UacMode(m) => st.uac_mode = UacMode::try_from(m).ok(),
         UsbHidEvent::EqPreset(preset) => {
             st.eq_preset = Some(preset);
+            if st
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| c.peq_switch_on_device)
+            {
+                return; // The transport probes the DSP independently of the selected slot.
+            }
             st.eq_enabled = Some(preset != 0 && preset != 240);
             if preset == 0 {
                 st.master_gain_db = None;
@@ -1094,7 +1101,7 @@ pub fn usb_live_status_plan(
     Ok(steps)
 }
 
-/// Query steps to fetch USB PEQ master gain and `band_count` bands (only call when `preset != 0`).
+/// Query steps to fetch USB PEQ master gain and `band_count` bands.
 pub fn usb_peq_detail_plan(band_count: u8) -> Vec<UsbExchangeStep> {
     let mut steps = Vec::with_capacity(1 + band_count as usize);
     steps.push(UsbExchangeStep {

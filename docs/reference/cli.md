@@ -38,7 +38,7 @@ Set display brightness on a Device that supports it. The BTR17 uses levels `1` t
 
 `dacpilot eq <STATE>`
 
-Turn EQ on or off. On values are `on`, `1`, `true`, and `yes`. Off values are `off`, `0`, `false`, and `no`. See [PEQ and Headphone Profiles](../learn.md#peq-and-headphone-profiles).
+Turn EQ on or off on a supported Transport. For BTR17 USB, use the EQ switch on the Device and select a preset with `eq-preset`. On values are `on`, `1`, `true`, and `yes`. Off values are `off`, `0`, `false`, and `no`. See [PEQ and Headphone Profiles](../learn.md#peq-and-headphone-profiles).
 
 ### `eq-preset`
 
