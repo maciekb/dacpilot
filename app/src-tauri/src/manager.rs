@@ -1,10 +1,12 @@
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use dacpilot_protocol::UsbSlotCurve;
 use dacpilot_protocol::{
     CommandOutcome, DangerAction, DeviceCapabilities, DeviceCommand, DeviceState, HeadphoneProfile,
     TransportKind,
 };
+use dacpilot_transport::usb::{UsbSlotAction, UsbSlotResult};
 use dacpilot_transport::{
     protocol_tracer, query_now_playing, ActiveTransport, BleBtr17Transport, DeviceWatcher,
     NowPlayingInfo, UsbBtr17Transport, WatchEvent,
@@ -85,6 +87,28 @@ impl DeviceConnection for ActiveTransportConnection {
         command: &'a DeviceCommand,
     ) -> BoxFuture<'a, Result<CommandOutcome, String>> {
         Box::pin(async move { self.0.execute(command).await.map_err(|e| e.to_string()) })
+    }
+
+    fn check_user_slot(&self, slot: u8) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let ActiveTransport::Usb(usb) = &self.0 else {
+                return Err("Connect the BTR17 over USB.".into());
+            };
+            usb.check_user_slot(slot).map_err(|e| e.to_string())
+        })
+    }
+
+    fn edit_usb_slot<'a>(
+        &'a self,
+        curve: &'a UsbSlotCurve,
+        action: UsbSlotAction,
+    ) -> BoxFuture<'a, Result<UsbSlotResult, String>> {
+        Box::pin(async move {
+            let ActiveTransport::Usb(usb) = &self.0 else {
+                return Err("Connect the BTR17 over USB.".into());
+            };
+            usb.edit_user_slot(curve, action).map_err(|e| e.to_string())
+        })
     }
 
     fn execute_danger(&self, action: DangerAction) -> BoxFuture<'_, Result<(), String>> {

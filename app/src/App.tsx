@@ -6,7 +6,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { CommitSlider } from "./CommitSlider";
 import { tauriDacClient, type DacClient } from "./dacClient";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
-import { PeqEditor } from "./PeqEditor";
+import { PeqEditor, type UsbSlotDrafts } from "./PeqEditor";
 import { ToggleSwitch } from "./ToggleSwitch";
 import { useDacSession } from "./useDacSession";
 import type { ProtocolFamily } from "./types";
@@ -29,6 +29,7 @@ function formatProtocolLabel(p: ProtocolFamily): string {
 }
 
 export function App({ client = tauriDacClient }: AppProps = {}) {
+  const draftStore = useState<UsbSlotDrafts>({});
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const {
     state,
@@ -489,6 +490,7 @@ export function App({ client = tauriDacClient }: AppProps = {}) {
           {activeTab === "equalizer" && showPeqTab && (
             <div className="view-stack" role="tabpanel" aria-label="Equalizer">
               <PeqEditor
+                draftStore={draftStore}
                 client={client}
                 state={state}
                 catalog={catalog}

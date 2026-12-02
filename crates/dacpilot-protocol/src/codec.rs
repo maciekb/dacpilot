@@ -1195,7 +1195,11 @@ pub fn usb_encode_command(
             post_sync = PostWriteSync::ReloadPeq { delay_ms: 80 };
             out
         }
-        DeviceCommand::SaveUsbPeq => vec![step(encode_save_to_dac(), 300, 0)],
+        // Standalone dongles retain their original save contract. BTR17 requires
+        // a complete physical readback and an explicitly addressed USER slot.
+        DeviceCommand::SaveUsbPeq if !caps.peq_switch_on_device => {
+            vec![step(encode_save_to_dac(0xA1), 300, 0)]
+        }
         _ => return Err(unsupported(normalized.name())),
     };
 

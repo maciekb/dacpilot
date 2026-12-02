@@ -11,6 +11,7 @@ import type {
   HeadphoneProfile,
   NowPlayingInfo,
   PeqProfileData,
+  PeqBand,
   TraceEntry,
 } from "./types";
 
@@ -20,6 +21,17 @@ export interface PeqTarget {
   generation: number;
   preset: number | null;
 }
+
+export interface UsbSlotCurve {
+  slot: number;
+  master_gain_db: number;
+  bands: PeqBand[];
+}
+
+export type UsbSlotAction = "save" | "reapply";
+export type UsbSlotResult =
+  | { status: "save_sent" | "reapplied" }
+  | { status: "curve_changed"; curve: UsbSlotCurve };
 
 /**
  * Typed frontend seam isolating all Tauri IPC calls and event subscriptions.
@@ -35,6 +47,7 @@ export interface DacClient {
   refreshState(): Promise<DeviceState>;
   discoverBle(generation: number, selection: string | null): Promise<DeviceState>;
   answerBlePrompt(generation: number, token: number, id: string, allow: boolean): Promise<void>;
+  editUsbSlot(curve: UsbSlotCurve, action: UsbSlotAction, target: PeqTarget): Promise<UsbSlotResult>;
   executeCommand(command: DeviceCommand, target?: PeqTarget): Promise<DeviceState>;
   dangerAction(action: DangerAction, confirmToken: "CONFIRM"): Promise<DeviceState>;
   listProfiles(): Promise<HeadphoneProfile[]>;
@@ -67,6 +80,7 @@ export function createTauriDacClient(): DacClient {
     discoverBle: (generation, selection) => invoke("discover_ble", { generation, selection }),
     answerBlePrompt: (generation, token, id, allow) => invoke("answer_ble_prompt", { generation, token, id, allow }),
     refreshState: () => invoke<DeviceState>("refresh_state"),
+    editUsbSlot: (curve, action, target) => invoke("edit_usb_slot", { curve, action, target }),
     executeCommand: (command, target) => invoke<DeviceState>("execute_device_command", { command, target }),
     dangerAction: (action, confirmToken) =>
       invoke<DeviceState>("danger_action", { action, confirmToken }),

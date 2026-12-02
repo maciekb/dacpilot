@@ -9,6 +9,32 @@ pub const BTR17_MAX_PEQ_BANDS: usize = 10;
 pub const BTR17_DEFAULT_FREQS: [u16; BTR17_MAX_PEQ_BANDS] =
     [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsbSlotCurve {
+    pub slot: u8,
+    pub master_gain_db: f32,
+    pub bands: Vec<PeqBand>,
+}
+
+impl UsbSlotCurve {
+    /// Compare complete BTR17 curves at USB wire resolution (0.1 dB, 1 Hz, 0.01 Q).
+    pub fn matches(&self, actual: &Self) -> bool {
+        let tenths = |n: f32| (n * 10.0).round();
+        let hundredths = |n: f32| (n * 100.0).round();
+        self.slot == actual.slot
+            && self.bands.len() == BTR17_MAX_PEQ_BANDS
+            && actual.bands.len() == BTR17_MAX_PEQ_BANDS
+            && tenths(self.master_gain_db) == tenths(actual.master_gain_db)
+            && self.bands.iter().zip(&actual.bands).all(|(draft, live)| {
+                draft.index == live.index
+                    && draft.freq_hz == live.freq_hz
+                    && draft.filter_type == live.filter_type
+                    && tenths(draft.gain_db) == tenths(live.gain_db)
+                    && hundredths(draft.q) == hundredths(live.q)
+            })
+    }
+}
+
 /// Portable PEQ preset structure used for AutoEQ `.txt` and `fiiocontrol-oss` JSON import/export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeqProfileData {

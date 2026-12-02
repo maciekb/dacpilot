@@ -86,8 +86,8 @@ pub fn encode_set_eq_preset(preset_id: u8) -> [u8; BTR17_HID_REPORT_LEN] {
     encode_set(hid_cmd::EQ_PRESET, &[preset_id])
 }
 
-pub fn encode_save_to_dac() -> [u8; BTR17_HID_REPORT_LEN] {
-    encode_set(hid_cmd::SAVE_TO_DAC, &[0xA1])
+pub fn encode_save_to_dac(slot: u8) -> [u8; BTR17_HID_REPORT_LEN] {
+    encode_set(hid_cmd::SAVE_TO_DAC, &[slot])
 }
 
 #[derive(Debug, Clone, PartialEq)]

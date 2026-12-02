@@ -7,11 +7,13 @@ mod tray;
 
 use std::sync::Arc;
 
+use dacpilot_protocol::UsbSlotCurve;
 use dacpilot_protocol::{
     export_autoeq_txt, export_peq_json, format_anonymized_trace_log, inspect_dfu_image,
     parse_autoeq_txt, parse_peq_json, DangerAction, DeviceCatalog, DeviceCommand, DeviceState,
     DfuReport, DriverRegistry, HeadphoneProfile, PeqProfileData, TraceEntry,
 };
+use dacpilot_transport::usb::{UsbSlotAction, UsbSlotResult};
 use dacpilot_transport::{protocol_tracer, NowPlayingInfo};
 use tauri::{AppHandle, Manager, State};
 
@@ -85,6 +87,16 @@ async fn answer_ble_prompt(
 #[tauri::command]
 async fn refresh_state(state: State<'_, Arc<SessionManager>>) -> Result<DeviceState, String> {
     state.refresh_full().await
+}
+
+#[tauri::command]
+async fn edit_usb_slot(
+    target: session::PeqTarget,
+    curve: UsbSlotCurve,
+    action: UsbSlotAction,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<UsbSlotResult, String> {
+    state.edit_usb_slot(target, curve, action).await
 }
 
 #[tauri::command]
@@ -238,6 +250,7 @@ pub fn run() {
             discover_ble,
             answer_ble_prompt,
             execute_device_command,
+            edit_usb_slot,
             parse_autoeq_text,
             export_autoeq_text,
             parse_peq_json_text,

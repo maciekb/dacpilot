@@ -195,7 +195,7 @@ Interfejs 4 (`VID=0x2972`, `PID=0x0088`, `UsagePage=0x01`, `Usage=0x00`), raport
 | `22` (`0x16`) | GET / SET | Zweryfikowane na żywo: `07 bb 0b 00 00 16 01 00 00 ee` → `0x00` | Wybrany preset UAC PEQ. `0..6`: Jazz, Pop, Rock, Dance, R&B, Classic, Hip-Hop. `160..169`: USER1..10. `240`: Bypass. |
 | `23` (`0x17`) | GET / SET | `[gain_hi, gain_lo]` (`LEN=2`, i16 BE = `dB * 10`) | Master Gain UAC PEQ (`-24.0..+12.0 dB`) |
 | `24` (`0x18`) | GET | Zweryfikowane na żywo: `07 bb 0b 00 00 18 01 0a 00 ee` → **`10`** | Liczba pasm UAC PEQ (`0x0A` = 10) |
-| `25` (`0x19`) | SET | `[0xA1]` (`LEN=1`) | Zapis konfiguracji PEQ do pamięci nieulotnej DAC |
+| `25` (`0x19`) | SET | `[slot]` (`LEN=1`), USER1–USER10 = `0xA0..0xA9` | Request storage of the addressed USER slot. HID tests verify the transmitted slot byte. Power-cycle persistence on BTR17 v1.28 awaits [hardware verification](https://github.com/maciekb/dacpilot/issues/23). |
 | `26` (`0x1A`) | GET / SET | `[0]` lub `[1]` | Pole `eqSwitch`. Ograniczenie odczytu na BTR17 opisano powyżej. |
 
 ---

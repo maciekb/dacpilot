@@ -29,12 +29,12 @@ export class PeqWrites {
     }, 110);
   }
 
-  async perform(action: () => Promise<DeviceState>): Promise<void> {
+  async perform(action: () => Promise<DeviceState | void>): Promise<void> {
     if (!this.active) return;
     const generation = this.generation;
     try {
       const state = await this.afterEdits(action);
-      if (this.generation === generation) this.publish(state);
+      if (state && this.generation === generation) this.publish(state);
     } catch (error) {
       if (this.generation === generation) throw error;
     }

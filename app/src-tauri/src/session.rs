@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dacpilot_protocol::UsbSlotCurve;
 use dacpilot_protocol::{
     BleCandidate, BleCompanion, BleWritePrompt, CommandOutcome, DangerAction, DeviceCapabilities,
     DeviceCommand, DeviceState, GainLevel, HeadphoneProfile, TransportKind,
 };
+use dacpilot_transport::usb::{UsbSlotAction, UsbSlotResult};
 use dacpilot_transport::{
     protocol_tracer, CompanionScan, CompanionTarget, DeviceIdentity, DeviceWatcher, NowPlayingInfo,
     WatchEvent,
@@ -69,6 +71,16 @@ pub trait DeviceConnection: Send + Sync {
         &'a self,
         command: &'a DeviceCommand,
     ) -> BoxFuture<'a, Result<CommandOutcome, String>>;
+    fn check_user_slot(&self, _slot: u8) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("BTR17 USER slot verification is unavailable.".into()) })
+    }
+    fn edit_usb_slot<'a>(
+        &'a self,
+        _curve: &'a UsbSlotCurve,
+        _action: UsbSlotAction,
+    ) -> BoxFuture<'a, Result<UsbSlotResult, String>> {
+        Box::pin(async { Err("BTR17 USER slot editing is unavailable.".into()) })
+    }
     fn execute_danger(&self, action: DangerAction) -> BoxFuture<'_, Result<(), String>>;
     fn subscribe_ble_battery(&self) -> Option<broadcast::Receiver<u8>>;
     fn subscribe_ble_disconnect(&self) -> Option<watch::Receiver<bool>>;
@@ -1258,12 +1270,60 @@ impl SessionManager {
         self.execute_checked(command, None).await
     }
 
+    pub async fn edit_usb_slot(
+        &self,
+        target: PeqTarget,
+        curve: UsbSlotCurve,
+        action: UsbSlotAction,
+    ) -> Result<UsbSlotResult, String> {
+        if target.preset != Some(curve.slot) {
+            return Err("The draft belongs to a different USER slot.".into());
+        }
+        let (_commands, link, generation) = self.command_target(Some(target)).await?;
+        let usb = link.usb().ok_or("Connect the BTR17 over USB.")?;
+        let result = usb.edit_usb_slot(&curve, action).await?;
+        let active = match &result {
+            UsbSlotResult::CurveChanged { curve } => curve,
+            UsbSlotResult::SaveSent | UsbSlotResult::Reapplied => &curve,
+        };
+        let mut device = self.device.lock().await;
+        if device.state.session_generation == generation
+            && device.state.eq_preset == Some(active.slot)
+        {
+            let cmd = DeviceCommand::ApplyPeqBands {
+                master_gain_db: active.master_gain_db,
+                bands: active.bands.clone(),
+            }
+            .normalize()
+            .map_err(|e| e.to_string())?;
+            cmd.apply_optimistic(&mut device.state);
+            device.revision += 1;
+            device.committed_revision = device.revision;
+            drop(device);
+            self.publish_state().await;
+        }
+        Ok(result)
+    }
+
     pub async fn execute_checked(
         &self,
         command: DeviceCommand,
         target: Option<PeqTarget>,
     ) -> Result<DeviceState, String> {
+        let edit_slot = target.as_ref().and_then(|t| t.preset);
         let (_commands, link, generation) = self.command_target(target).await?;
+        if let (Some(slot), Some(usb)) = (edit_slot, link.usb()) {
+            if usb.driver_id() == "fiio-btr17"
+                && matches!(
+                    command,
+                    DeviceCommand::SetMasterGain { .. }
+                        | DeviceCommand::SetPeqBand { .. }
+                        | DeviceCommand::ApplyPeqBands { .. }
+                )
+            {
+                usb.check_user_slot(slot).await?;
+            }
+        }
         if link.is_hybrid() && !command.is_peq_command() {
             let command = command
                 .clone()

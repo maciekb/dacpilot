@@ -1,9 +1,10 @@
+import { useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import { PeqEditor } from "./PeqEditor";
+import { PeqEditor, type UsbSlotDrafts } from "./PeqEditor";
 import { App } from "./App";
-import type { DacClient } from "./dacClient";
+import type { DacClient, PeqTarget, UsbSlotAction, UsbSlotCurve, UsbSlotResult } from "./dacClient";
 import {
   DEFAULT_SETTINGS,
   EMPTY_CATALOG,
@@ -157,6 +158,7 @@ class FakeDacClient implements DacClient {
     }
     return this.state;
   }
+  async editUsbSlot(_curve: UsbSlotCurve, _action: UsbSlotAction, _target: PeqTarget): Promise<UsbSlotResult> { return { status: "save_sent" }; }
   async dangerAction(action: DangerAction, confirmToken: "CONFIRM") {
     this.dangers.push({ action, confirmToken });
     return this.state;
@@ -419,11 +421,17 @@ describe("App over DacClient seam", () => {
   });
 });
 
+function TestEditor(props: Omit<ComponentProps<typeof PeqEditor>, "draftStore">) {
+  const draftStore = useState<UsbSlotDrafts>({});
+  return <PeqEditor {...props} draftStore={draftStore} />;
+}
+
 describe("PEQ edits on USB", () => {
-  function editor() {
+  function editor(btr17 = false) {
     const state: DeviceState = {
       ...EMPTY_STATE, connected: true, transport: "usb_hid", eq_preset: 160,
       capabilities: makeUsbCapabilities(), peq_bands: makeTestCatalog().default_flat_bands,
+      driver_id: btr17 ? "fiio-btr17" : null, master_gain_db: 0, eq_enabled: true,
     };
     const client = new FakeDacClient(state);
     const onError = vi.fn();
@@ -434,9 +442,78 @@ describe("PEQ edits on USB", () => {
         try { await fn(); } catch (error) { onError(String(error)); }
       },
     };
-    const screen = render(<PeqEditor {...props} />);
+    const screen = render(<TestEditor {...props} />);
     return { client, props, screen };
   }
+
+  it("saves the intended unassigned USER1 curve only after a pending edit finishes", async () => {
+    const { client } = editor(true);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.spyOn(client, "executeCommand").mockImplementation(async () => { await pending; return client.state; });
+    const save = vi.spyOn(client, "editUsbSlot");
+    fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
+    await act(async () => {});
+    expect(save).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(save).toHaveBeenCalledWith(
+      { slot: 160, master_gain_db: -3, bands: client.catalog.default_flat_bands },
+      "save", { generation: 0, preset: 160 },
+    );
+    expect(screen.getByText(/Save sent to USER1. Persistence unconfirmed/)).toBeTruthy();
+    expect(client.profiles).toEqual([]);
+  });
+
+  it("retains a draft across physical preset changes and resolves a different device curve explicitly", async () => {
+    const { client, props, screen: view } = editor(true);
+    fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-4" } });
+    view.rerender(<TestEditor {...props} state={{ ...props.state, eq_preset: 2 }} />);
+    expect(screen.getByText(/Draft retained for USER1/)).toBeTruthy();
+    view.rerender(<TestEditor {...props} />);
+    const preamp = screen.getByLabelText("Master Gain Preamp") as HTMLInputElement;
+    expect(preamp.value).toBe("-4");
+    const deviceCurve = { slot: 160, master_gain_db: -1, bands: client.catalog.default_flat_bands };
+    const edit = vi.spyOn(client, "editUsbSlot").mockResolvedValueOnce({ status: "curve_changed", curve: deviceCurve });
+    fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
+    const reapply = await screen.findByRole("button", { name: "Reapply draft" });
+    expect(preamp.value).toBe("-4");
+    expect((screen.getByRole("button", { name: "Save to USER1" }) as HTMLButtonElement).disabled).toBe(true);
+    edit.mockRejectedValueOnce("USB disconnected");
+    fireEvent.click(reapply);
+    await act(async () => {});
+    expect(props.onError).toHaveBeenCalledWith("USB disconnected");
+    expect(screen.getByRole("button", { name: "Load device curve" })).toBeTruthy();
+    edit.mockResolvedValueOnce({ status: "reapplied" });
+    fireEvent.click(screen.getByRole("button", { name: "Reapply draft" }));
+    await screen.findByText(/Draft reapplied to USER1. Active curve verified/);
+    expect(edit.mock.calls.map(([, action]) => action)).toEqual(["save", "reapply", "reapply"]);
+    edit.mockResolvedValueOnce({ status: "curve_changed", curve: deviceCurve });
+    fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Load device curve" }));
+    expect(preamp.value).toBe("-1");
+  });
+
+  it("keeps the previous connection's draft available without applying it to the next unit", async () => {
+    const { client, props, screen: view } = editor(true);
+    fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-4" } });
+    view.rerender(<TestEditor {...props} state={{ ...props.state, session_generation: 5 }} />);
+    expect((screen.getByLabelText("Master Gain Preamp") as HTMLInputElement).value).toBe("0");
+    expect(screen.getByRole("button", { name: "Export USER1 draft" })).toBeTruthy();
+    expect(client.commands).toEqual([]);
+  });
+
+  it("uses the reset curve as the draft after auditioning it", async () => {
+    const { client } = editor(true);
+    fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Reset USER1/ }));
+    await act(async () => {});
+    const save = vi.spyOn(client, "editUsbSlot");
+    fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
+    await act(async () => {});
+    expect(save.mock.calls[0][0].master_gain_db).toBe(0);
+  });
 
   it("waits for the edited preamp to be acknowledged before saving", async () => {
     vi.useFakeTimers();
@@ -492,7 +569,7 @@ describe("PEQ edits on USB", () => {
     try {
       const { client, props, screen: view } = editor();
       fireEvent.change(screen.getByLabelText("Master Gain Preamp"), { target: { value: "-3" } });
-      view.rerender(<PeqEditor {...props} state={{ ...props.state, session_generation: 2 }} />);
+      view.rerender(<TestEditor {...props} state={{ ...props.state, session_generation: 2 }} />);
       await act(() => vi.advanceTimersByTimeAsync(200));
       expect(client.commands).toEqual([]);
     } finally { vi.useRealTimers(); }
