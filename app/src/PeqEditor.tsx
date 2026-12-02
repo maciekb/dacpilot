@@ -1,3 +1,4 @@
+import { UsbPresetSelect } from "./UsbPresetSelect";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { downloadTextFile, type DacClient } from "./dacClient";
@@ -68,7 +69,10 @@ export function PeqEditor({
   const needsSaveToDac = caps ? caps.peq_needs_save_to_dac : isUsb;
   const activePresetInfo = catalog.eq_presets.find((p) => p.id === state.eq_preset);
   const isEditablePreset = activePresetInfo ? activePresetInfo.custom : false;
-  const canEdit = state.connected && supportsPeq && isEditablePreset;
+  const usbOff = isUsb && (caps?.peq_switch_on_device
+    ? state.eq_enabled === false
+    : state.eq_preset === 0);
+  const canEdit = state.connected && supportsPeq && isEditablePreset && !usbOff;
 
   const bands = useMemo(
     () => (state.peq_bands.length > 0 ? state.peq_bands : flatBandsFromCatalog(catalog)),
@@ -348,30 +352,18 @@ export function PeqEditor({
     });
   }, [masterGain, bands, catalog]);
 
-  const usbPresets = catalog.eq_presets.filter((p) => p.custom || p.id === 240);
-
   return (
     <>
       <article className="card">
         <div className="peq-header-bar">
           <div className="actions">
             {isUsb && (
-              <select
-                aria-label="USB PEQ Preset"
+              <UsbPresetSelect
+                state={state}
+                catalog={catalog}
                 disabled={busy}
-                value={state.eq_preset ?? 0}
-                onChange={(e) => {
-                  const id = Number(e.currentTarget.value);
-                  void runPeqAction(() => execute({ type: "set_eq_preset", id }));
-                }}
-              >
-                <option value={0}>OFF</option>
-                {usbPresets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
+                onSelect={(id) => void runPeqAction(() => execute({ type: "set_eq_preset", id }))}
+              />
             )}
             {isBle && (
               <select
@@ -391,7 +383,7 @@ export function PeqEditor({
               </select>
             )}
 
-            {state.connected && !(isUsb && state.eq_preset === 0) && (
+            {state.connected && !usbOff && (
               <div className="master-gain-bar">
                 <span className="label">Preamp</span>
                 <input
@@ -533,9 +525,11 @@ export function PeqEditor({
           <p className="muted-note">
             Connect your DAC via Bluetooth or USB to inspect and shape the hardware PEQ curve.
           </p>
-        ) : isUsb && state.eq_preset === 0 ? (
+        ) : usbOff ? (
           <p className="muted-note">
-            USB UAC PEQ is currently OFF. Choose a USER1–USER10 preset above to load and edit bands.
+            {caps?.peq_switch_on_device
+              ? "The EQ curve is unavailable while EQ is off."
+              : "USB UAC PEQ is currently OFF. Choose a USER1–USER10 preset above to load and edit bands."}
           </p>
         ) : (
           <>

@@ -94,6 +94,7 @@ pub struct TrayLayoutKey {
     pub has_gain: bool,
     pub has_dac_filter: bool,
     pub has_eq: bool,
+    pub peq_switch_on_device: bool,
 }
 
 impl TrayLayoutKey {
@@ -107,6 +108,7 @@ impl TrayLayoutKey {
                 has_gain: false,
                 has_dac_filter: false,
                 has_eq: false,
+                peq_switch_on_device: false,
             };
         }
         let is_usb = state.transport == Some(TransportKind::UsbHid);
@@ -125,6 +127,7 @@ impl TrayLayoutKey {
             has_gain: caps.has_gain,
             has_dac_filter: caps.has_dac_filter,
             has_eq: caps.has_peq || caps.has_eq_switch,
+            peq_switch_on_device: caps.peq_switch_on_device,
         }
     }
 }
@@ -219,7 +222,7 @@ impl TrayModel {
         let mut eq_off_checked = None;
         let mut eq_presets = Vec::new();
         if layout.has_eq {
-            if layout.is_usb {
+            if layout.is_usb && !layout.peq_switch_on_device {
                 eq_presets.push(TrayPresetItem {
                     id: 0,
                     label: "OFF".into(),
@@ -246,7 +249,7 @@ impl TrayModel {
                     eq_presets.push(TrayPresetItem {
                         id: preset.id,
                         label: preset.label.into(),
-                        checked: state.eq_enabled != Some(false)
+                        checked: (layout.peq_switch_on_device || state.eq_enabled != Some(false))
                             && state.eq_preset == Some(preset.id),
                         group: EqMenuGroup::Custom,
                     });
@@ -255,7 +258,7 @@ impl TrayModel {
                     eq_presets.push(TrayPresetItem {
                         id: preset.id,
                         label: preset.label.into(),
-                        checked: state.eq_enabled != Some(false)
+                        checked: (layout.peq_switch_on_device || state.eq_enabled != Some(false))
                             && state.eq_preset == Some(preset.id),
                         group: EqMenuGroup::BuiltIn,
                     });
@@ -620,8 +623,12 @@ fn build_wry_menu(app: &AppHandle, model: TrayModel) -> tauri::Result<(Menu<Wry>
                 let off_item = CheckMenuItem::with_id(
                     app,
                     TrayAction::EqOff.menu_id(),
-                    "OFF",
-                    true,
+                    if model.layout.peq_switch_on_device {
+                        "EQ OFF (device switch)"
+                    } else {
+                        "OFF"
+                    },
+                    !model.layout.peq_switch_on_device,
                     off_checked,
                     None::<&str>,
                 )?;
@@ -904,10 +911,23 @@ mod tests {
         assert!(usb_model.gain_low_checked.is_none());
         assert!(usb_model.dac_filters.is_empty());
         assert!(usb_model.volume_text.is_none());
-        // On USB HID, preset 0 is checked as "OFF"
-        let off_entry = usb_model.eq_presets.iter().find(|p| p.id == 0).unwrap();
-        assert_eq!(off_entry.label, "OFF");
-        assert!(off_entry.checked);
+        assert_eq!(usb_model.eq_off_checked, Some(true));
+        let jazz = usb_model.eq_presets.iter().find(|p| p.id == 0).unwrap();
+        assert_eq!(jazz.label, "Jazz");
+        assert!(jazz.checked);
+        assert!(usb_model.eq_presets.iter().any(|p| p.label == "Rock"));
+        let rock = DeviceState {
+            eq_enabled: Some(true),
+            eq_preset: Some(2),
+            ..usb_btr17.clone()
+        };
+        let TrayUpdate::Patch(changes) = usb_model.diff(&TrayModel::from_state(&rock, &settings))
+        else {
+            panic!("a preset change must preserve the open menu");
+        };
+        assert!(changes.contains(&TrayPatch::EqOff(false)));
+        assert!(changes.contains(&TrayPatch::EqPreset(0, false)));
+        assert!(changes.contains(&TrayPatch::EqPreset(2, true)));
 
         // Switching to KA17 USB dongle rebuilds with gain + filters + volume enabled
         let ka17 = DeviceState {

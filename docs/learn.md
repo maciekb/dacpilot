@@ -28,6 +28,8 @@ Two DACs can use the same Transport and expose different controls. DacPilot matc
 
 **Parametric EQ (PEQ)** adjusts the frequency response. A band has a center frequency, gain, Q (which controls bandwidth), and filter type. Open **Equalizer** to see how the bands combine. The editor can import and export AutoEQ/EqualizerAPO text and compatible JSON. The JA11 has five bands and the BTR17 has ten. When a profile has more bands than the Device supports, DacPilot skips excess bands at 0 dB. Any excess band with gain or attenuation causes an error before the Device settings change.
 
+On the BTR17, **Overview**, **Equalizer**, and the tray offer seven factory presets, USER1–USER10, and Bypass over USB. Use the EQ menu on the BTR17 to turn processing on or off. Selecting a preset while EQ is off changes the stored selection.
+
 A **Headphone Profile** saves a set of PEQ bands, master gain, gain, and DAC filter settings locally for a pair of headphones. The desktop app can recall a saved profile from **Overview** and apply the settings available for the connected Device. Use **Save to DAC** in the equalizer when you want to store the current PEQ configuration on a Device that supports that operation.
 
 ## Sessions and the system tray

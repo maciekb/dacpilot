@@ -37,6 +37,7 @@ function makeBleCapabilities(): DeviceCapabilities {
     has_dac_filter: true,
     has_distortion_comp: true,
     has_eq_switch: true,
+    peq_switch_on_device: false,
     has_peq: true,
     peq_bands: 10,
     peq_needs_save_to_dac: false,
@@ -69,6 +70,7 @@ function makeUsbCapabilities(): DeviceCapabilities {
     has_dac_filter: false,
     has_distortion_comp: false,
     has_eq_switch: false,
+    peq_switch_on_device: true,
     peq_needs_save_to_dac: true,
     has_display: false,
     has_screen_rotation: false,
@@ -93,6 +95,7 @@ function makeTestCatalog(): DeviceCatalog {
     ],
     eq_presets: [
       { id: 0, label: "Jazz", custom: false },
+      { id: 2, label: "Rock", custom: false },
       { id: 160, label: "USER1", custom: true },
       { id: 240, label: "Bypass", custom: false },
     ],
@@ -241,7 +244,7 @@ describe("App over DacClient seam", () => {
     expect(client.commands).toHaveLength(0);
   });
 
-  it("hides Device tab on BTR17 USB and never shows Jazz badge for USB preset 0", async () => {
+  it("shows the selected USB slot separately from the BTR17 EQ power state", async () => {
     const usbState: DeviceState = {
       ...EMPTY_STATE,
       connected: true,
@@ -281,7 +284,18 @@ describe("App over DacClient seam", () => {
       expect(screen.getByText("USB · 96 kHz / 24-bit")).toBeTruthy();
     });
     expect(screen.queryByRole("tab", { name: "Device" })).toBeNull();
-    expect(screen.queryByText("Jazz")).toBeNull();
+    const preset = screen.getByRole("combobox", { name: "USB PEQ Preset" });
+    expect((preset as HTMLSelectElement).selectedOptions[0].text).toBe("Jazz");
+    expect(screen.getByText(/Enable it on the BTR17/)).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Equalizer" })).toBeTruthy();
+    fireEvent.change(preset, { target: { value: "2" } });
+    await waitFor(() => expect(client.commands).toContainEqual({ type: "set_eq_preset", id: 2 }));
+    fireEvent.click(screen.getByRole("tab", { name: "Equalizer" }));
+    const editorPreset = screen.getByRole("combobox", { name: "USB PEQ Preset" }) as HTMLSelectElement;
+    expect(editorPreset.selectedOptions[0].text).toBe("Rock");
+    fireEvent.change(editorPreset, { target: { value: "0" } });
+    await waitFor(() => expect(client.commands).toContainEqual({ type: "set_eq_preset", id: 0 }));
+    expect(client.commands.map((command) => command.type)).toEqual(["set_eq_preset", "set_eq_preset"]);
   });
 
   it("requires two-step confirmation before firing DangerAction and dispatches typed DeviceCommands", async () => {
@@ -354,6 +368,7 @@ describe("App over DacClient seam", () => {
       has_bluetooth_codec: false,
       has_usb_audio_stream: true,
       has_eq_switch: false,
+      peq_switch_on_device: true,
       peq_needs_save_to_dac: true,
     };
     const hybridState: DeviceState = {
@@ -367,13 +382,13 @@ describe("App over DacClient seam", () => {
       volume: 54,
       gain: "low",
       dac_filter: 0,
-      eq_enabled: false,
+      eq_enabled: true,
       eq_preset: 0,
       battery_percent: 80,
       display: {
         codec_label: "—",
         usb_stream_label: "96 kHz / 16-bit",
-        active_eq_preset_label: "OFF",
+        active_eq_preset_label: "Jazz",
         dac_filter_name: "Minimum phase",
         sections: {
           overview_audio: true,
@@ -395,7 +410,12 @@ describe("App over DacClient seam", () => {
     });
     expect(screen.getByRole("tab", { name: "Device" })).toBeTruthy();
     expect(screen.getByLabelText("DAC Filter")).toBeTruthy();
-    expect(screen.getByLabelText("USB PEQ Preset")).toBeTruthy();
+    const selected = () => (screen.getByLabelText("USB PEQ Preset") as HTMLSelectElement).selectedOptions[0].text;
+    expect(selected()).toBe("Jazz");
+    fireEvent.click(screen.getByRole("tab", { name: /Equalizer/ }));
+    expect(selected()).toBe("Jazz");
+    expect(screen.getByRole("img", { name: /frequency response graph/ })).toBeTruthy();
+    expect((screen.getByLabelText("Master Gain Preamp") as HTMLInputElement).disabled).toBe(true);
   });
 });
 
