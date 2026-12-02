@@ -34,6 +34,8 @@ A **Headphone Profile** saves a set of PEQ bands, master gain, gain, and DAC fil
 
 On a BTR17 without a USB serial number, choose the locally named unit after connecting. Choose **Later** to listen, switch presets, or edit USER slots before identifying it. On first applying a profile, select a USER slot on that unit. An unassigned slot can already contain a curve. Check the slot before confirming that you want to replace the curve for listening.
 
+If USB disconnects during application, some settings may already have reached the BTR17. Reconnect and identify the same unit to see the selected preset, preamp, and bands read from the device. An incomplete read leaves the active curve unconfirmed. Choose **Read device curve** to check again or **Reapply** to send the profile explicitly. The automatic USB profile waits while this interruption is unresolved.
+
 To keep an edited curve on the BTR17, choose the save action for its slot, for example **Save to USER3**. DacPilot reads the slot, preamp, and bands before sending the request. If another controller changed the curve, you can load the device curve or reapply your draft. A matching readback confirms the active curve. The message **Persistence unconfirmed** means the device has yet to confirm that the curve survives power-off.
 
 ## Sessions and the system tray
