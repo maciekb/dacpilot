@@ -14,7 +14,7 @@ On the BTR17, BLE reads battery and Bluetooth telemetry and controls settings su
 
 The app labels a model match and shows its peripheral ID. On the first settings change, check the device and the requested action, then confirm to execute it. The tray, shortcuts and profiles use the same permission. A brief BLE disconnect keeps USB audio and PEQ available. Only the selected BLE source can resume this session's permission. Switching sources, reconnecting USB or restarting the app requires fresh confirmation.
 
-An automatic Headphone Profile can apply USB PEQ immediately. If BLE control is unavailable, the app shows which profile was partially applied. Choose **Apply profile** to apply its remaining settings. Confirming another change never replays the profile. Danger Actions retain their own confirmation.
+An automatic Headphone Profile can apply USB PEQ immediately. If BLE control is unavailable, the companion panel names the profile and the skipped settings. Once BLE connects, choose **Apply gain**, **Apply DAC filter**, or **Apply gain and DAC filter**, as offered. This sends only those settings and preserves any USB EQ edits. Switching profiles or slots dismisses the previous action. Danger Actions retain their own confirmation.
 
 The [`--transport`](reference/cli.md#--transport) option lets you choose how the CLI opens a connection. On Linux, USB HID access can require the [DacPilot udev rule](../README.md#linux-usb-hid-permissions-udev).
 

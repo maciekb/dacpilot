@@ -426,6 +426,8 @@ pub struct BleWritePrompt {
 pub struct PartialProfile {
     pub id: String,
     pub name: String,
+    pub gain: Option<GainLevel>,
+    pub dac_filter: Option<u8>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,12 +446,23 @@ impl BleCompanion {
     }
 }
 
+/// Desktop identification of one physical BTR17 USB connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbUnitSession {
+    /// Stable while a BLE companion joins or leaves the same USB connection.
+    pub connection: u64,
+    pub id: Option<String>,
+    pub deferred: bool,
+}
+
 /// Device-agnostic snapshot of a connected DAC/AMP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceState {
     /// Desktop Session connection generation, used to invalidate pending PEQ edits.
     #[serde(default)]
     pub session_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_unit: Option<UsbUnitSession>,
     pub connected: bool,
     /// True when the transport disconnected and the displayed fields are the last known values.
     #[serde(default)]

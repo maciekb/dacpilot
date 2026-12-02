@@ -164,10 +164,22 @@ export interface BleCompanion {
   verified: boolean;
   write_confirmed: boolean;
   prompt: { token: number; action: string } | null;
-  partial_profile: Pick<HeadphoneProfile, "id" | "name"> | null;
+  partial_profile: Pick<HeadphoneProfile, "id" | "name" | "gain" | "dac_filter"> | null;
+}
+
+export interface UsbUnitSession {
+  connection: number;
+  id: string | null;
+  deferred: boolean;
+}
+
+export interface NamedUsbUnit {
+  id: string;
+  name: string;
 }
 
 export interface DeviceState {
+  usb_unit?: UsbUnitSession;
   session_generation?: number;
   connected: boolean;
   stale: boolean;
@@ -264,6 +276,7 @@ export interface AppSettings {
   shortcut_cycle_profile: string;
   auto_profile_ble_id: string | null;
   auto_profile_usb_id: string | null;
+  named_usb_units: NamedUsbUnit[];
   protocol_inspector_enabled: boolean;
 }
 
@@ -367,6 +380,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shortcut_cycle_profile: "CmdOrCtrl+Shift+E",
   auto_profile_ble_id: null,
   auto_profile_usb_id: null,
+  named_usb_units: [],
   protocol_inspector_enabled: false,
 };
 

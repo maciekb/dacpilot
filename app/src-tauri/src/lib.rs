@@ -65,6 +65,15 @@ async fn disconnect_device(state: State<'_, Arc<SessionManager>>) -> Result<Devi
 }
 
 #[tauri::command]
+async fn choose_usb_unit(
+    connection: u64,
+    choice: session::UsbUnitChoice,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.choose_usb_unit(connection, choice).await
+}
+
+#[tauri::command]
 async fn discover_ble(
     generation: u64,
     selection: Option<String>,
@@ -153,6 +162,15 @@ async fn apply_profile(
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<DeviceState, String> {
     state.apply_profile_checked(profile, target).await
+}
+
+#[tauri::command]
+async fn complete_profile_settings(
+    target: session::PeqTarget,
+    profile_id: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.complete_profile_settings(target, &profile_id).await
 }
 
 #[tauri::command]
@@ -247,6 +265,7 @@ pub fn run() {
             connect_device,
             disconnect_device,
             refresh_state,
+            choose_usb_unit,
             discover_ble,
             answer_ble_prompt,
             execute_device_command,
@@ -259,6 +278,7 @@ pub fn run() {
             save_profile,
             delete_profile,
             apply_profile,
+            complete_profile_settings,
             get_now_playing,
             get_protocol_trace,
             clear_protocol_trace,

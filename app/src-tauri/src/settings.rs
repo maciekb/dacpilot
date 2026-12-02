@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedUsbUnit {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
     /// Automatically detect and switch between USB HID and BLE when the BTR17 mode switch changes.
@@ -25,6 +31,7 @@ pub struct AppSettings {
     pub auto_profile_ble_id: Option<String>,
     /// Optional saved headphone profile ID to auto-apply when switching to USB HID.
     pub auto_profile_usb_id: Option<String>,
+    pub named_usb_units: Vec<NamedUsbUnit>,
     /// Enable raw TX/RX Protocol Inspector capture (off by default).
     pub protocol_inspector_enabled: bool,
 }
@@ -42,6 +49,7 @@ impl Default for AppSettings {
             shortcut_cycle_profile: "CmdOrCtrl+Shift+E".into(),
             auto_profile_ble_id: None,
             auto_profile_usb_id: None,
+            named_usb_units: Vec::new(),
             protocol_inspector_enabled: false,
         }
     }
@@ -71,16 +79,15 @@ pub fn load_settings(app: &AppHandle) -> AppSettings {
     settings
 }
 
-pub fn save_settings(app: &AppHandle, settings: &AppSettings) {
-    let Some(path) = settings_path(app) else {
-        return;
-    };
+pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path(app).ok_or("Unable to resolve app config directory")?;
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(path, json);
-    }
+    let json = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+    let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&pending, json).map_err(|error| error.to_string())?;
+    fs::rename(&pending, path).map_err(|error| error.to_string())
 }
 
 pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {
