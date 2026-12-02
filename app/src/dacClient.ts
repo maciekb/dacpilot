@@ -19,6 +19,13 @@ export type ConnectMode = "auto" | "ble" | "usb";
 
 export type UsbUnitChoice = { type: "select"; id: string } | { type: "add"; name: string } | { type: "later" };
 
+export interface UsbSlotChoice {
+  connection: number;
+  unit_id: string;
+  slot: number;
+  previous_profile_id: string | null;
+}
+
 export interface PeqTarget {
   generation: number;
   preset: number | null;
@@ -57,7 +64,7 @@ export interface DacClient {
   saveProfile(profile: HeadphoneProfile): Promise<HeadphoneProfile[]>;
   deleteProfile(id: string): Promise<HeadphoneProfile[]>;
   completeProfileSettings(target: PeqTarget, profileId: string): Promise<DeviceState>;
-  applyProfile(profile: HeadphoneProfile, target?: PeqTarget): Promise<DeviceState>;
+  applyProfile(profile: HeadphoneProfile, target?: PeqTarget, choice?: UsbSlotChoice): Promise<DeviceState>;
   parseAutoEq(text: string, name: string): Promise<PeqProfileData>;
   exportAutoEq(profile: PeqProfileData): Promise<string>;
   parsePeqJson(json: string, name: string): Promise<PeqProfileData>;
@@ -93,7 +100,7 @@ export function createTauriDacClient(): DacClient {
     saveProfile: (profile) => invoke<HeadphoneProfile[]>("save_profile", { profile }),
     deleteProfile: (id) => invoke<HeadphoneProfile[]>("delete_profile", { id }),
     completeProfileSettings: (target, profileId) => invoke<DeviceState>("complete_profile_settings", { target, profileId }),
-    applyProfile: (profile, target) => invoke<DeviceState>("apply_profile", { profile, target }),
+    applyProfile: (profile, target, choice) => invoke<DeviceState>("apply_profile", { profile, target, choice }),
     parseAutoEq: (text, name) => invoke<PeqProfileData>("parse_autoeq_text", { text, name }),
     exportAutoEq: (profile) => invoke<string>("export_autoeq_text", { profile }),
     parsePeqJson: (json, name) => invoke<PeqProfileData>("parse_peq_json_text", { json, name }),

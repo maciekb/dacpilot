@@ -327,13 +327,12 @@ impl UsbBtr17Transport {
             .as_ref()
             .is_some_and(|c| c.peq_switch_on_device);
         let probe = if on_device {
-            // If one request times out, try a different DSP register before reporting OFF.
-            let reply = self.exchange(&encode_get(hid_cmd::MASTER_GAIN, &[]), 120)?;
-            let probe = match reply {
-                Some(gain @ UsbHidEvent::MasterGainDb(_)) => Some(gain),
-                _ => self
-                    .exchange(&encode_get(hid_cmd::PEQ_BAND, &[0]), 120)?
-                    .filter(|ev| matches!(ev, UsbHidEvent::Band(b) if b.index == 0)),
+            let probe = {
+                let _guard = self
+                    .io_lock
+                    .lock()
+                    .map_err(|_| TransportError::Usb("USB HID I/O lock poisoned".into()))?;
+                self.probe_dsp_locked()?
             };
             st.eq_enabled = Some(probe.is_some());
             if probe.is_none() {
@@ -457,27 +456,50 @@ impl UsbBtr17Transport {
         Ok(())
     }
 
+    fn probe_dsp_locked(&self) -> Result<Option<UsbHidEvent>, TransportError> {
+        // Jazz and OFF may both report preset zero. Only a live DSP responds to these reads.
+        match self.exchange_locked(&encode_get(hid_cmd::MASTER_GAIN, &[]), 120)? {
+            Some(gain @ UsbHidEvent::MasterGainDb(_)) => Ok(Some(gain)),
+            _ => Ok(self
+                .exchange_locked(&encode_get(hid_cmd::PEQ_BAND, &[0]), 120)?
+                .filter(|ev| matches!(ev, UsbHidEvent::Band(b) if b.index == 0))),
+        }
+    }
+
+    /// Select a profile's assigned slot and verify what is active for listening.
+    pub fn apply_profile_curve(
+        &self,
+        curve: &UsbSlotCurve,
+    ) -> Result<UsbSlotCurve, TransportError> {
+        self.validate_user_curve(curve)?;
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| TransportError::Usb("USB HID I/O lock poisoned".into()))?;
+        if self.probe_dsp_locked()?.is_none() {
+            return Err(TransportError::Usb(
+                "Enable EQ on the BTR17 and retry.".into(),
+            ));
+        }
+        self.write_peq_command_locked(DeviceCommand::SetEqPreset { id: curve.slot })?;
+        self.read_user_preamp_locked(curve.slot)?;
+        let actual = self.write_and_read_curve_locked(curve)?;
+        if !curve.matches(&actual) {
+            return Err(TransportError::Usb(format!(
+                "The curve read back from USER{} differs from the profile.",
+                curve.slot - 159
+            )));
+        }
+        Ok(actual)
+    }
+
     /// Explicit operations on a BTR17 USB USER slot.
     pub fn edit_user_slot(
         &self,
         curve: &UsbSlotCurve,
         action: UsbSlotAction,
     ) -> Result<UsbSlotResult, TransportError> {
-        if self.driver.id() != "fiio-btr17" || !(0xa0..=0xa9).contains(&curve.slot) {
-            return Err(TransportError::Usb(
-                "Select a writable BTR17 USER slot.".into(),
-            ));
-        }
-        if curve.bands.len() != BTR17_MAX_PEQ_BANDS
-            || !curve.master_gain_db.is_finite()
-            || curve.bands.iter().enumerate().any(|(i, b)| {
-                usize::from(b.index) != i || !b.gain_db.is_finite() || !b.q.is_finite()
-            })
-        {
-            return Err(TransportError::Usb(
-                "The draft must include the preamp and all ten BTR17 bands.".into(),
-            ));
-        }
+        self.validate_user_curve(curve)?;
         let _guard = self
             .io_lock
             .lock()
@@ -499,19 +521,7 @@ impl UsbBtr17Transport {
                 Ok(UsbSlotResult::SaveSent)
             }
             UsbSlotAction::Reapply => {
-                let plan = usb_encode_command(
-                    self.protocol()?,
-                    &self.capabilities(),
-                    DeviceCommand::ApplyPeqBands {
-                        master_gain_db: curve.master_gain_db,
-                        bands: curve.bands.clone(),
-                    },
-                )?;
-                for step in plan.steps {
-                    self.exchange_locked(&step.report, step.timeout_ms)?;
-                    self.pace(step.pacing_ms);
-                }
-                let actual = self.read_user_slot_locked(curve.slot)?;
+                let actual = self.write_and_read_curve_locked(curve)?;
                 if curve.matches(&actual) {
                     Ok(UsbSlotResult::Reapplied)
                 } else {
@@ -519,6 +529,48 @@ impl UsbBtr17Transport {
                 }
             }
         }
+    }
+
+    fn validate_user_curve(&self, curve: &UsbSlotCurve) -> Result<(), TransportError> {
+        if self.driver.id() != "fiio-btr17" || !(0xa0..=0xa9).contains(&curve.slot) {
+            return Err(TransportError::Usb(
+                "Select a writable BTR17 USER slot.".into(),
+            ));
+        }
+        if curve.bands.len() != BTR17_MAX_PEQ_BANDS
+            || !curve.master_gain_db.is_finite()
+            || curve.bands.iter().enumerate().any(|(i, b)| {
+                usize::from(b.index) != i || !b.gain_db.is_finite() || !b.q.is_finite()
+            })
+        {
+            return Err(TransportError::Usb(
+                "The draft must include the preamp and all ten BTR17 bands.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_peq_command_locked(&self, command: DeviceCommand) -> Result<(), TransportError> {
+        let plan = usb_encode_command(self.protocol()?, &self.capabilities(), command)?;
+        for step in plan.steps {
+            self.exchange_locked(&step.report, step.timeout_ms)?;
+            self.pace(step.pacing_ms);
+        }
+        if let PostWriteSync::ReloadPeq { delay_ms } = plan.post_sync {
+            self.pace(delay_ms);
+        }
+        Ok(())
+    }
+
+    fn write_and_read_curve_locked(
+        &self,
+        curve: &UsbSlotCurve,
+    ) -> Result<UsbSlotCurve, TransportError> {
+        self.write_peq_command_locked(DeviceCommand::ApplyPeqBands {
+            master_gain_db: curve.master_gain_db,
+            bands: curve.bands.clone(),
+        })?;
+        self.read_user_slot_locked(curve.slot)
     }
 
     pub fn check_user_slot(&self, slot: u8) -> Result<(), TransportError> {
@@ -833,6 +885,92 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("failed write"));
+    }
+
+    #[test]
+    fn applying_from_jazz_verifies_user3_and_all_bands_without_saving() {
+        let mut bands = dacpilot_protocol::peq::default_flat_bands();
+        bands[3].gain_db = 4.5;
+        let curve = UsbSlotCurve {
+            slot: 0xa2,
+            master_gain_db: -2.0,
+            bands,
+        };
+        for case in [
+            "Jazz",
+            "OFF",
+            "selection refused",
+            "band mismatch",
+            "incomplete",
+        ] {
+            let slot = Mutex::new(0u8);
+            let gain = Mutex::new([0u8; 2]);
+            let bands = Mutex::new(
+                dacpilot_protocol::peq::default_flat_bands()
+                    .iter()
+                    .map(|band| encode_set_band(band)[7..15].to_vec())
+                    .collect::<Vec<_>>(),
+            );
+            let (link, written, _) = FakeUsbRawLink::new(move |req| {
+                let cmd = req[5];
+                if req[1] == 0xaa {
+                    match cmd {
+                        hid_cmd::EQ_PRESET if case != "selection refused" => {
+                            *slot.lock().unwrap() = req[7]
+                        }
+                        hid_cmd::MASTER_GAIN => *gain.lock().unwrap() = [req[7], req[8]],
+                        hid_cmd::PEQ_BAND if case != "band mismatch" => {
+                            bands.lock().unwrap()[req[7] as usize].copy_from_slice(&req[7..15])
+                        }
+                        _ => {}
+                    }
+                    return vec![req.to_vec()];
+                }
+                match cmd {
+                    hid_cmd::EQ_PRESET => vec![usb_rsp(cmd, &[*slot.lock().unwrap()])],
+                    hid_cmd::MASTER_GAIN if case != "OFF" => {
+                        vec![usb_rsp(cmd, &*gain.lock().unwrap())]
+                    }
+                    hid_cmd::PEQ_BAND
+                        if case != "OFF" && !(case == "incomplete" && req[7] == 9) =>
+                    {
+                        vec![usb_rsp(cmd, &bands.lock().unwrap()[req[7] as usize])]
+                    }
+                    _ => vec![],
+                }
+            });
+            let driver = DriverRegistry::global().by_id("fiio-btr17").unwrap();
+            let usb =
+                UsbBtr17Transport::from_raw_link(driver, Box::new(link), Box::new(|_| None), false);
+            let outcome = usb.apply_profile_curve(&curve);
+            let reports = written.lock().unwrap();
+            assert!(reports.iter().all(|r| r[5] != hid_cmd::SAVE_TO_DAC));
+            let writes: Vec<_> = reports.iter().filter(|r| r[1] == 0xaa).collect();
+            match case {
+                "Jazz" => {
+                    assert_eq!(outcome.unwrap(), curve);
+                    assert_eq!((writes[0][5], writes[0][7]), (hid_cmd::EQ_PRESET, 0xa2));
+                    assert_eq!(writes.len(), 12);
+                    let select = reports.iter().position(|r| r[1] == 0xaa).unwrap();
+                    let preamp = reports
+                        .iter()
+                        .position(|r| r[1] == 0xaa && r[5] == hid_cmd::MASTER_GAIN)
+                        .unwrap();
+                    assert!(reports[select + 1..preamp]
+                        .iter()
+                        .any(|r| r[1] == 0xbb && r[5] == hid_cmd::EQ_PRESET));
+                }
+                "OFF" => {
+                    assert!(outcome.unwrap_err().to_string().contains("Enable EQ"));
+                    assert!(writes.is_empty());
+                }
+                "selection refused" => {
+                    assert!(outcome.is_err());
+                    assert_eq!(writes.len(), 1);
+                }
+                _ => assert!(outcome.is_err(), "{case}"),
+            }
+        }
     }
 
     #[test]

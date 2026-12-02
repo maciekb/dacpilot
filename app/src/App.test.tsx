@@ -303,6 +303,62 @@ describe("App over DacClient seam", () => {
     expect(client.chooseUsbUnit).toHaveBeenLastCalledWith(7, { type: "select", id: "local:2" });
   });
 
+  it("explains USER slot replacement, cancels without applying, and confirms a named transfer", async () => {
+    const client = new FakeDacClient({
+      ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17", transport: "usb_hid",
+      capabilities: makeUsbCapabilities(), session_generation: 7, eq_preset: 0, eq_enabled: true,
+      display: { ...EMPTY_STATE.display, sections: { ...EMPTY_STATE.display.sections, peq_tab: true } },
+      usb_unit: { connection: 7, id: "local:1", deferred: false },
+    });
+    client.settings = { ...client.settings, named_usb_units: [{ id: "local:1", name: "Home BTR17" }],
+      usb_profile_slots: { "local:1": { ie: 162 } } };
+    const hd = { id: "hd", name: "HD 6XX", master_gain_db: -2, bands: [], gain: null, dac_filter: null };
+    client.profiles = [hd, { ...hd, id: "ie", name: "IE 600" }];
+    client.catalog.eq_presets.push({ id: 162, label: "USER3", custom: true });
+    const apply = vi.spyOn(client, "applyProfile");
+    render(<App client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "HD 6XX" }));
+    expect(await screen.findByRole("dialog", { name: /HD 6XX/ })).toBeTruthy();
+    expect(screen.getByText(/unassigned slot may already contain a curve/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "Equalizer" }));
+    fireEvent.click(await screen.findByRole("button", { name: "HD 6XX" }));
+    fireEvent.change(await screen.findByRole("combobox", { name: "USER slot" }), { target: { value: "162" } });
+    expect(screen.getByText(/replace the active curve in USER3/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Transfer USER3 from IE 600 and apply HD 6XX" }));
+    await waitFor(() => expect(apply).toHaveBeenCalledWith(hd, { generation: 7, preset: 0 },
+      { connection: 7, unit_id: "local:1", slot: 162, previous_profile_id: "ie" }));
+    expect(client.commands).toEqual([]);
+  });
+
+  it("uses the verified profile curve for subsequent edits and saves in its assigned slot", async () => {
+    const bands = makeTestCatalog().default_flat_bands;
+    const client = new FakeDacClient({
+      ...EMPTY_STATE, connected: true, driver_id: "fiio-btr17", transport: "usb_hid",
+      capabilities: makeUsbCapabilities(), session_generation: 1, eq_preset: 160, eq_enabled: true,
+      peq_bands: bands, master_gain_db: 0,
+      display: { ...EMPTY_STATE.display, sections: { ...EMPTY_STATE.display.sections, peq_tab: true } },
+      usb_unit: { connection: 1, id: "local:1", deferred: false },
+    });
+    client.settings = { ...client.settings, usb_profile_slots: { "local:1": { ie: 160 } } };
+    client.profiles = [{ id: "ie", name: "IE 600", master_gain_db: -2, bands, gain: null, dac_filter: null }];
+    vi.spyOn(client, "applyProfile").mockResolvedValue({ ...client.state, master_gain_db: -2 });
+    const save = vi.spyOn(client, "editUsbSlot");
+    render(<App client={client} />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Equalizer" }));
+    const preamp = screen.getByLabelText("Master Gain Preamp") as HTMLInputElement;
+    fireEvent.change(preamp, { target: { value: "-4" } });
+    fireEvent.click(screen.getByRole("button", { name: "IE 600" }));
+    await screen.findByText(/Applied IE 600 to USER1. Active curve verified/);
+    expect(preamp.value).toBe("-2");
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save to USER1" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(
+      { slot: 160, master_gain_db: -2, bands }, "save", { generation: 1, preset: 160 },
+    ));
+  });
+
   it("offers only the skipped DAC filter when the BLE companion is linked", async () => {
     const peer = { name: "BTR17", id: "ble-one" };
     const pending = { id: "ie-600", name: "IE 600", gain: null, dac_filter: 0 };
@@ -522,7 +578,7 @@ describe("PEQ edits on USB", () => {
     const onError = vi.fn();
     const props = {
       client, catalog: client.catalog, profiles: [], busy: false, state,
-      onStateChange: vi.fn(), onLocalPatch: vi.fn(), onProfilesChange: vi.fn(), onError,
+      onApplyProfile: vi.fn(), onStateChange: vi.fn(), onLocalPatch: vi.fn(), onProfilesChange: vi.fn(), onError,
       runCmd: async <T,>(fn: () => Promise<T>) => {
         try { await fn(); } catch (error) { onError(String(error)); }
       },

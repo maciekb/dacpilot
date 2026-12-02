@@ -1,7 +1,7 @@
 import { UsbPresetSelect } from "./UsbPresetSelect";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { downloadTextFile, type DacClient, type UsbSlotAction, type UsbSlotCurve } from "./dacClient";
+import { downloadTextFile, type DacClient, type PeqTarget, type UsbSlotAction, type UsbSlotCurve } from "./dacClient";
 import { PeqWrites } from "./peqWrites";
 import { PeqBandRow } from "./PeqBandRow";
 import {
@@ -33,6 +33,7 @@ interface PeqEditorProps {
   busy: boolean;
   onStateChange: (next: DeviceState) => void;
   onLocalPatch: (updater: (prev: DeviceState) => DeviceState) => void;
+  onApplyProfile: (profile: HeadphoneProfile, target: PeqTarget) => Promise<void>;
   onProfilesChange: (next: HeadphoneProfile[]) => void;
   onError: (msg: string | null) => void;
   runCmd: <T>(fn: () => Promise<T>, onOk?: (res: T) => void) => Promise<void>;
@@ -62,6 +63,7 @@ export function PeqEditor({
   busy,
   onStateChange,
   onLocalPatch,
+  onApplyProfile,
   onProfilesChange,
   onError,
   runCmd,
@@ -815,9 +817,9 @@ export function PeqEditor({
               <div key={p.id} className="profile-chip">
                 <button
                   className="btn"
-                  disabled={!canEdit || busy}
+                  disabled={busy || (state.usb_unit ? !state.connected : !canEdit)}
                   title={`Apply ${p.name} (Preamp ${p.master_gain_db.toFixed(1)} dB)`}
-                  onClick={() => runPeqAction(() => client.applyProfile(p, target))}
+                  onClick={() => void runCmd(() => writes.perform(() => onApplyProfile(p, target)))}
                 >
                   {p.name}
                 </button>

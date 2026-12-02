@@ -159,9 +159,12 @@ fn delete_profile(id: String, app: AppHandle) -> Result<Vec<HeadphoneProfile>, S
 async fn apply_profile(
     profile: HeadphoneProfile,
     target: Option<session::PeqTarget>,
+    choice: Option<session::UsbSlotChoice>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<DeviceState, String> {
-    state.apply_profile_checked(profile, target).await
+    state
+        .assign_and_apply_profile(profile, target, choice)
+        .await
 }
 
 #[tauri::command]

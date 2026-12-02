@@ -89,6 +89,19 @@ impl DeviceConnection for ActiveTransportConnection {
         Box::pin(async move { self.0.execute(command).await.map_err(|e| e.to_string()) })
     }
 
+    fn apply_profile_curve<'a>(
+        &'a self,
+        curve: &'a UsbSlotCurve,
+    ) -> BoxFuture<'a, Result<UsbSlotCurve, String>> {
+        Box::pin(async move {
+            let ActiveTransport::Usb(usb) = &self.0 else {
+                return Err("Connect the BTR17 over USB.".into());
+            };
+            usb.apply_profile_curve(curve)
+                .map_err(|error| error.to_string())
+        })
+    }
+
     fn check_user_slot(&self, slot: u8) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let ActiveTransport::Usb(usb) = &self.0 else {

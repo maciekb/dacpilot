@@ -83,7 +83,7 @@ export function BleCompanionPanel({ state, info, client, onError, busy, complete
         {linked && <button className="btn btn-sm" disabled={busy}
           onClick={() => void completeProfileSettings(partial.id)}>Apply {skipped}</button>}
       </div>}
-      {prompt && peer && <dialog ref={dialog} className="card ble-prompt" aria-labelledby="ble-prompt-title"
+      {prompt && peer && <dialog ref={dialog} className="card confirm-dialog" aria-labelledby="ble-prompt-title"
         onCancel={(event) => { event.preventDefault(); void answer(false); }}>
         <h2 id="ble-prompt-title">Enable BLE control for {label}?</h2>
         <p>USB and BLE match by model. Confirm this device to allow settings changes for this USB session.</p>

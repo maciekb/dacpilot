@@ -277,6 +277,7 @@ export interface AppSettings {
   auto_profile_ble_id: string | null;
   auto_profile_usb_id: string | null;
   named_usb_units: NamedUsbUnit[];
+  usb_profile_slots: Record<string, Record<string, number>>;
   protocol_inspector_enabled: boolean;
 }
 
@@ -381,6 +382,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   auto_profile_ble_id: null,
   auto_profile_usb_id: null,
   named_usb_units: [],
+  usb_profile_slots: {},
   protocol_inspector_enabled: false,
 };
 

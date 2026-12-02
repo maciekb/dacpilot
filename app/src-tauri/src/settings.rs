@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -31,6 +32,8 @@ pub struct AppSettings {
     pub auto_profile_ble_id: Option<String>,
     /// Optional saved headphone profile ID to auto-apply when switching to USB HID.
     pub auto_profile_usb_id: Option<String>,
+    /// Physical unit ID -> portable profile ID -> writable USER preset ID.
+    pub usb_profile_slots: BTreeMap<String, BTreeMap<String, u8>>,
     pub named_usb_units: Vec<NamedUsbUnit>,
     /// Enable raw TX/RX Protocol Inspector capture (off by default).
     pub protocol_inspector_enabled: bool,
@@ -49,9 +52,20 @@ impl Default for AppSettings {
             shortcut_cycle_profile: "CmdOrCtrl+Shift+E".into(),
             auto_profile_ble_id: None,
             auto_profile_usb_id: None,
+            usb_profile_slots: BTreeMap::new(),
             named_usb_units: Vec::new(),
             protocol_inspector_enabled: false,
         }
+    }
+}
+
+impl AppSettings {
+    pub fn assigned_slot(&self, unit_id: &str, profile_id: &str) -> Option<u8> {
+        self.usb_profile_slots
+            .get(unit_id)?
+            .get(profile_id)
+            .copied()
+            .filter(|slot| (0xa0..=0xa9).contains(slot))
     }
 }
 
