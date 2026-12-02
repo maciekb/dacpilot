@@ -453,6 +453,8 @@ pub struct UsbUnitSession {
     pub connection: u64,
     pub id: Option<String>,
     pub deferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_notice: Option<String>,
 }
 
 /// Device-agnostic snapshot of a connected DAC/AMP.

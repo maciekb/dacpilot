@@ -34,7 +34,9 @@ A **Headphone Profile** saves a set of PEQ bands, master gain, gain, and DAC fil
 
 ## Sessions and the system tray
 
-The desktop **Session** tracks Device connections and updates Device State. With **Auto-Switch** enabled, the Session can reconnect after a Device disappears or changes Transport. **Settings** also lets you choose a Headphone Profile to apply automatically on a BLE or USB connection.
+The desktop **Session** tracks Device connections and updates Device State. With **Auto-Switch** enabled, the Session can reconnect after a Device disappears or changes Transport. For a connected BTR17, choose its **Automatic USB profile** in **Settings**, or select **Off**. On upgrade, DacPilot offers your previous USB-wide choice and asks you to confirm its USER slot. Other BTR17 units keep their own selections. If physical EQ is off when the unit connects, DacPilot explains the skip. After enabling EQ, apply the profile manually to hear it.
+
+Updating a Headphone Profile keeps its slot assignments. Deleting it clears its assignments and automatic selections across units while preserving the curves on the Devices.
 
 The system tray uses a **Tray Model** built from Device State and your preferences. Its controls let you change available settings, such as gain or EQ preset, without opening the main window.
 

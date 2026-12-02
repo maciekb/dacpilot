@@ -116,6 +116,8 @@ pub trait DesktopHost: Send + Sync {
     fn apply_autostart(&self, enabled: bool) -> Result<bool, String>;
     fn sync_shortcuts(&self, settings: &AppSettings) -> Result<(), String>;
     fn load_profiles(&self) -> Vec<HeadphoneProfile>;
+    fn save_profile(&self, profile: HeadphoneProfile) -> Result<Vec<HeadphoneProfile>, String>;
+    fn delete_profile(&self, id: &str) -> Result<Vec<HeadphoneProfile>, String>;
     fn is_main_window_visible(&self) -> bool;
     fn show_ble_prompt(&self) {}
 }
@@ -270,8 +272,13 @@ impl ActiveLink {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UsbUnitChoice {
     Later,
-    Select { id: String },
-    Add { name: String },
+    Select {
+        id: String,
+        profile_id: Option<String>,
+    },
+    Add {
+        name: String,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -280,6 +287,8 @@ pub struct UsbSlotChoice {
     unit_id: String,
     slot: u8,
     previous_profile_id: Option<String>,
+    #[serde(default)]
+    automatic: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -351,6 +360,7 @@ impl SessionDevice {
                         .and_then(|target| target.identity)
                         .map(|identity| format!("serial:{}", identity.serial())),
                     deferred: false,
+                    automatic_notice: None,
                 })
         };
         state.ble_companion = link.as_ref().and_then(|next| {
@@ -548,6 +558,110 @@ impl SessionManager {
         self.settings.lock().await.clone()
     }
 
+    pub async fn save_library_profile(
+        &self,
+        profile: HeadphoneProfile,
+    ) -> Result<Vec<HeadphoneProfile>, String> {
+        let _commands = self.command_lock.lock().await;
+        self.host.save_profile(profile)
+    }
+
+    pub async fn delete_library_profile(&self, id: &str) -> Result<Vec<HeadphoneProfile>, String> {
+        let _commands = self.command_lock.lock().await;
+        let mut settings = self.settings.lock().await;
+        let mut next = settings.clone();
+        for slots in next.usb_profile_slots.values_mut() {
+            slots.remove(id);
+        }
+        next.usb_profile_slots.retain(|_, slots| !slots.is_empty());
+        next.automatic_usb_profiles
+            .retain(|_, profile| profile != id);
+        for preference in [
+            &mut next.usb_profile_suggestion,
+            &mut next.auto_profile_usb_id,
+            &mut next.auto_profile_ble_id,
+        ] {
+            if preference.as_deref() == Some(id) {
+                *preference = None;
+            }
+        }
+        // Save references first. A crash between the two files can leave a profile
+        // unassigned, but cannot leave an automatic selection pointing to a deleted item.
+        let changed = next != *settings;
+        if changed {
+            self.host.save_settings(&next)?;
+        }
+        let library = match self.host.delete_profile(id) {
+            Ok(library) => library,
+            Err(error) => {
+                if changed {
+                    if let Err(restore) = self.host.save_settings(&settings) {
+                        *settings = next;
+                        self.host
+                            .emit_app_settings(&self.get_state().await, &settings);
+                        return Err(format!(
+                            "{error}. Could not restore the profile assignments: {restore}"
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if changed {
+            *settings = next;
+            self.host
+                .emit_app_settings(&self.get_state().await, &settings);
+        }
+        let mut device = self.device.lock().await;
+        if let Some(companion) = &mut device.state.ble_companion {
+            if companion
+                .partial_profile
+                .as_ref()
+                .is_some_and(|p| p.id == id)
+            {
+                companion.partial_profile = None;
+                self.host.emit_device_state(&device.state, &settings);
+            }
+        }
+        Ok(library)
+    }
+
+    pub async fn set_automatic_usb_profile(
+        &self,
+        connection: u64,
+        unit_id: &str,
+        profile_id: Option<String>,
+    ) -> Result<AppSettings, String> {
+        let _commands = self.command_lock.lock().await;
+        let mut settings = self.settings.lock().await;
+        let device = self.device.lock().await;
+        if !device.state.usb_unit.as_ref().is_some_and(|unit| {
+            unit.connection == connection && unit.id.as_deref() == Some(unit_id)
+        }) {
+            return Err("The BTR17 unit choice has expired.".into());
+        }
+        let mut next = settings.clone();
+        if let Some(id) = profile_id {
+            if settings.assigned_slot(unit_id, &id).is_none()
+                || !self
+                    .host
+                    .load_profiles()
+                    .iter()
+                    .any(|profile| profile.id == id)
+            {
+                return Err("Choose an assigned headphone profile for this unit.".into());
+            }
+            next.automatic_usb_profiles.insert(unit_id.into(), id);
+        } else {
+            next.automatic_usb_profiles.remove(unit_id);
+        }
+        next.usb_profile_suggestion = None;
+        self.host.save_settings(&next)?;
+        *settings = next;
+        self.host.emit_app_settings(&device.state, &settings);
+        Ok(settings.clone())
+    }
+
     pub async fn choose_usb_unit(
         &self,
         connection: u64,
@@ -561,12 +675,23 @@ impl SessionManager {
             .as_mut()
             .filter(|unit| unit.connection == connection && unit.id.is_none())
             .ok_or("The BTR17 unit choice has expired")?;
+        let mut automatic_profile = None;
         match choice {
             UsbUnitChoice::Later => unit.deferred = true,
-            UsbUnitChoice::Select { id } => {
+            UsbUnitChoice::Select { id, profile_id } => {
                 if !settings.named_usb_units.iter().any(|entry| entry.id == id) {
                     return Err("Unknown BTR17 unit".into());
                 }
+                let configured = settings.automatic_usb_profile(&id).filter(|id| {
+                    self.host
+                        .load_profiles()
+                        .iter()
+                        .any(|entry| entry.id == *id)
+                });
+                if profile_id.as_deref() != configured {
+                    return Err("The automatic profile changed. Choose the unit again.".into());
+                }
+                automatic_profile = profile_id;
                 unit.id = Some(id);
                 unit.deferred = false;
             }
@@ -603,7 +728,10 @@ impl SessionManager {
             }
         }
         self.host.emit_device_state(&device.state, &settings);
-        Ok(device.state.clone())
+        let state = device.state.clone();
+        drop(device);
+        drop(settings);
+        Ok(self.apply_automatic_profile(state, automatic_profile).await)
     }
 
     pub async fn get_now_playing(&self) -> Option<NowPlayingInfo> {
@@ -649,6 +777,22 @@ impl SessionManager {
             // The picker owns these entries; an older preferences form may not contain them.
             next.named_usb_units.clone_from(&guard.named_usb_units);
             next.usb_profile_slots.clone_from(&guard.usb_profile_slots);
+            next.automatic_usb_profiles
+                .clone_from(&guard.automatic_usb_profiles);
+            next.usb_profile_suggestion
+                .clone_from(&guard.usb_profile_suggestion);
+            for (id, current) in [
+                (&mut next.auto_profile_ble_id, &guard.auto_profile_ble_id),
+                (&mut next.auto_profile_usb_id, &guard.auto_profile_usb_id),
+            ] {
+                if id != current
+                    && id
+                        .as_ref()
+                        .is_some_and(|id| !self.host.load_profiles().iter().any(|p| &p.id == id))
+                {
+                    *id = None;
+                }
+            }
             self.host.save_settings(&next)?;
             *guard = next.clone();
         }
@@ -951,22 +1095,57 @@ impl SessionManager {
             let is_ble_only = link.kind() == TransportKind::Ble;
             let auto_profile_id = {
                 let s = self.settings.lock().await;
-                if is_ble_only {
+                if let Some(unit) = &published.usb_unit {
+                    unit.id
+                        .as_deref()
+                        .and_then(|id| s.automatic_usb_profile(id))
+                        .map(str::to_owned)
+                } else if is_ble_only {
                     s.auto_profile_ble_id.clone()
                 } else {
                     s.auto_profile_usb_id.clone()
                 }
             };
-            if let Some(pid) = auto_profile_id {
-                if let Some(profile) = self.host.load_profiles().into_iter().find(|p| p.id == pid) {
-                    if let Ok(after_profile) = self.apply_profile(profile, None, None, true).await {
-                        return Ok(after_profile);
-                    }
-                }
-            }
+            return Ok(self
+                .apply_automatic_profile(published, auto_profile_id)
+                .await);
         }
 
         Ok(published)
+    }
+
+    async fn apply_automatic_profile(
+        &self,
+        published: DeviceState,
+        id: Option<String>,
+    ) -> DeviceState {
+        let Some(profile) =
+            id.and_then(|id| self.host.load_profiles().into_iter().find(|p| p.id == id))
+        else {
+            return published;
+        };
+        let name = profile.name.clone();
+        let target = PeqTarget {
+            generation: published.session_generation,
+            preset: published.eq_preset,
+        };
+        let error = match self.apply_profile(profile, Some(target), None, true).await {
+            Ok(state) => return state,
+            Err(error) => error,
+        };
+        let settings = self.settings.lock().await;
+        let mut device = self.device.lock().await;
+        if device.state.session_generation == published.session_generation {
+            if let Some(unit) = &mut device.state.usb_unit {
+                unit.automatic_notice = Some(if error.contains("Enable EQ") {
+                    format!("Automatic profile {name} skipped because physical EQ is off.")
+                } else {
+                    format!("Could not apply automatic profile {name}. {error}")
+                });
+                self.host.emit_device_state(&device.state, &settings);
+            }
+        }
+        device.state.clone()
     }
 
     /// Link a concurrent BLE GATT control channel onto an already-active USB HID session.
@@ -1595,6 +1774,7 @@ impl SessionManager {
         generation: u64,
         profile: &HeadphoneProfile,
         choice: Option<UsbSlotChoice>,
+        automatic: bool,
     ) -> Result<Option<u8>, String> {
         let mut settings = self.settings.lock().await;
         let device = self.device.lock().await;
@@ -1612,6 +1792,9 @@ impl SessionManager {
             .id
             .as_deref()
             .ok_or("Choose the connected BTR17 before applying a headphone profile")?;
+        if automatic && settings.automatic_usb_profile(unit_id) != Some(profile.id.as_str()) {
+            return Err("The automatic profile changed.".into());
+        }
         let assigned = settings.assigned_slot(unit_id, &profile.id);
         let Some(choice) = choice else {
             return assigned
@@ -1638,11 +1821,22 @@ impl SessionManager {
             .iter()
             .find(|(_, slot)| **slot == choice.slot)
             .map(|(id, _)| id);
-        if assigned.is_some() || previous != choice.previous_profile_id.as_ref() {
+        if assigned.is_some_and(|slot| !choice.automatic || slot != choice.slot)
+            || previous != choice.previous_profile_id.as_ref()
+        {
             return Err("The slot assignment changed. Choose the profile again.".into());
         }
         assignments.retain(|_, slot| *slot != choice.slot);
         assignments.insert(profile.id.clone(), choice.slot);
+        if choice.automatic {
+            next.automatic_usb_profiles
+                .insert(unit_id.into(), profile.id.clone());
+            next.usb_profile_suggestion = None;
+        } else if choice.previous_profile_id.is_some()
+            && next.automatic_usb_profiles.get(unit_id) == choice.previous_profile_id.as_ref()
+        {
+            next.automatic_usb_profiles.remove(unit_id);
+        }
         self.host.save_settings(&next)?;
         *settings = next;
         self.host.emit_app_settings(&device.state, &settings);
@@ -1658,7 +1852,7 @@ impl SessionManager {
     ) -> Result<DeviceState, String> {
         let (_commands, link, generation) = self.command_target(target).await?;
         let slot = self
-            .resolve_profile_slot(generation, &profile, choice)
+            .resolve_profile_slot(generation, &profile, choice, automatic)
             .await?;
         let caps = link.capabilities();
         let peq = DeviceCommand::ApplyPeqBands {
@@ -1700,6 +1894,9 @@ impl SessionManager {
             let mut device = self.device.lock().await;
             if device.state.session_generation != generation {
                 return Err("The USB connection changed while applying the profile.".into());
+            }
+            if let Some(unit) = &mut device.state.usb_unit {
+                unit.automatic_notice = None;
             }
             device.state.eq_enabled = Some(true);
             device.state.eq_preset = Some(actual.slot);
@@ -1876,6 +2073,16 @@ mod tests {
         fn load_profiles(&self) -> Vec<HeadphoneProfile> {
             self.profiles.lock().unwrap().clone()
         }
+        fn save_profile(&self, profile: HeadphoneProfile) -> Result<Vec<HeadphoneProfile>, String> {
+            let mut profiles = self.profiles.lock().unwrap();
+            crate::profiles::upsert_profile_in_list(&mut profiles, profile);
+            Ok(profiles.clone())
+        }
+        fn delete_profile(&self, id: &str) -> Result<Vec<HeadphoneProfile>, String> {
+            let mut profiles = self.profiles.lock().unwrap();
+            profiles.retain(|p| p.id != id);
+            Ok(profiles.clone())
+        }
         fn is_main_window_visible(&self) -> bool {
             true
         }
@@ -1975,7 +2182,9 @@ mod tests {
             curve: &'a UsbSlotCurve,
         ) -> BoxFuture<'a, Result<UsbSlotCurve, String>> {
             Box::pin(async move {
-                if self.initial.eq_enabled == Some(false) {
+                let mut live = self.initial.clone();
+                self.read_live_telemetry(&mut live, true).await?;
+                if live.eq_enabled == Some(false) {
                     return Err("Enable EQ on the BTR17 and retry.".into());
                 }
                 self.execute(&DeviceCommand::SetEqPreset { id: curve.slot })
@@ -2092,6 +2301,7 @@ mod tests {
             ble_identity,
             usb_gate,
             Arc::new(StdMutex::new(vec!["ble-one".into()])),
+            None,
         )
     }
 
@@ -2100,6 +2310,7 @@ mod tests {
         ble_identity: Option<DeviceIdentity>,
         usb_gate: Option<Arc<ReadGate>>,
         ids: AvailableIds,
+        physical_eq: Option<Arc<AtomicBool>>,
     ) -> Btr17Fixture {
         let host = FakeHost::new(vec![]);
         let ble_commands = Arc::new(StdMutex::new(Vec::new()));
@@ -2148,7 +2359,11 @@ mod tests {
                     bat_tx,
                     _disc_tx: disc_tx,
                     disc_rx,
-                    poll_hook: None,
+                    poll_hook: physical_eq.clone().map(|switch| {
+                        Arc::new(move |state: &mut DeviceState| {
+                            state.eq_enabled = Some(switch.load(Ordering::Relaxed));
+                        }) as PollHook
+                    }),
                 }))
             }),
         });
@@ -2199,7 +2414,7 @@ mod tests {
     #[tokio::test]
     async fn preview_confirms_only_the_requested_action_and_expires_on_source_or_session_change() {
         let ids = Arc::new(StdMutex::new(vec!["first".into(), "second".into()]));
-        let (session, _, writes, _) = btr17_with_candidates(None, None, None, ids.clone());
+        let (session, _, writes, _) = btr17_with_candidates(None, None, None, ids.clone(), None);
         let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
         let ambiguous = session
             .discover_ble(usb.session_generation, None)
@@ -2395,7 +2610,13 @@ mod tests {
             .unwrap();
         assert!(usb.id.is_none());
         let chosen = restarted
-            .choose_usb_unit(usb.connection, UsbUnitChoice::Select { id: ids[1].clone() })
+            .choose_usb_unit(
+                usb.connection,
+                UsbUnitChoice::Select {
+                    id: ids[1].clone(),
+                    profile_id: None,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(chosen.usb_unit.unwrap().id.as_ref(), Some(&ids[1]));
@@ -2443,6 +2664,7 @@ mod tests {
                 unit_id: unit.id.unwrap(),
                 slot,
                 previous_profile_id: None,
+                automatic: false,
             };
             let state = session
                 .assign_and_apply_profile(ie.clone(), None, Some(choice))
@@ -2472,7 +2694,13 @@ mod tests {
                 .unwrap()
                 .connection;
             restarted
-                .choose_usb_unit(connection, UsbUnitChoice::Select { id: unit_id.into() })
+                .choose_usb_unit(
+                    connection,
+                    UsbUnitChoice::Select {
+                        id: unit_id.into(),
+                        profile_id: None,
+                    },
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -2483,11 +2711,16 @@ mod tests {
                     .eq_preset,
                 Some(slot)
             );
+            restarted
+                .set_automatic_usb_profile(connection, unit_id, Some(ie.id.clone()))
+                .await
+                .unwrap();
             let replace = |previous_profile_id| UsbSlotChoice {
                 connection,
                 unit_id: unit_id.into(),
                 slot,
                 previous_profile_id,
+                automatic: false,
             };
             let before = writes.lock().unwrap().len();
             assert!(restarted
@@ -2499,10 +2732,303 @@ mod tests {
                 .assign_and_apply_profile(hd.clone(), None, Some(replace(Some("ie".into()))))
                 .await
                 .unwrap();
+            assert_eq!(
+                restarted
+                    .get_settings()
+                    .await
+                    .automatic_usb_profile(unit_id),
+                None
+            );
             assert!(restarted.apply_headphone_profile(ie.clone()).await.is_err());
             assert_eq!(host.load_profiles(), vec![ie.clone(), hd.clone()]);
             restarted.disconnect_manual().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn upgrading_global_usb_choice_waits_for_explicit_setup_even_with_a_known_unit_and_slot()
+    {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let (session, host, _, writes) = btr17_session(serial, None, None);
+        let profile = HeadphoneProfile {
+            id: "ie".into(),
+            name: "IE 600".into(),
+            master_gain_db: -2.0,
+            bands: default_flat_bands(),
+            gain: None,
+            dac_filter: None,
+        };
+        host.profiles.lock().unwrap().push(profile.clone());
+        let legacy =
+            r#"{"auto_profile_usb_id":"ie","usb_profile_slots":{"serial:home":{"ie":162}}}"#;
+        let restarted = SessionManager::new(
+            AppSettings::from_json(legacy).unwrap(),
+            host.clone(),
+            session.connector.clone(),
+            test_watcher(),
+            Duration::ZERO,
+        );
+        restarted.connect_mode(ConnectMode::Usb).await.unwrap();
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "A legacy choice is only a suggestion"
+        );
+        assert_eq!(
+            restarted
+                .get_settings()
+                .await
+                .usb_profile_suggestion
+                .as_deref(),
+            Some("ie")
+        );
+        assert_eq!(host.load_profiles(), vec![profile]);
+    }
+
+    #[tokio::test]
+    async fn accepting_suggestion_configures_only_one_unit_and_later_applies_its_own_profile() {
+        let (original, host, _, writes) = btr17_session(None, None, None);
+        let ie = HeadphoneProfile {
+            id: "ie".into(),
+            name: "IE 600".into(),
+            master_gain_db: -2.0,
+            bands: default_flat_bands(),
+            gain: None,
+            dac_filter: None,
+        };
+        let hd = HeadphoneProfile {
+            id: "hd".into(),
+            name: "HD 6XX".into(),
+            master_gain_db: -4.0,
+            ..ie.clone()
+        };
+        host.profiles
+            .lock()
+            .unwrap()
+            .extend([ie.clone(), hd.clone()]);
+        let restart = |settings| {
+            SessionManager::new(
+                settings,
+                host.clone(),
+                original.connector.clone(),
+                test_watcher(),
+                Duration::ZERO,
+            )
+        };
+        let session = restart(AppSettings::from_json(r#"{"auto_profile_usb_id":"ie"}"#).unwrap());
+        for (name, profile, slot) in [("Home", &ie, 162), ("Office", &hd, 169)] {
+            let unit = session
+                .connect_mode(ConnectMode::Usb)
+                .await
+                .unwrap()
+                .usb_unit
+                .unwrap();
+            let chosen = session
+                .choose_usb_unit(unit.connection, UsbUnitChoice::Add { name: name.into() })
+                .await
+                .unwrap();
+            assert!(writes.lock().unwrap().is_empty());
+            let unit_id = chosen.usb_unit.unwrap().id.unwrap();
+            session.assign_and_apply_profile(profile.clone(), None, Some(serde_json::from_value(serde_json::json!({
+                "connection":unit.connection, "unit_id":unit_id, "slot":slot, "automatic":true
+            })).unwrap())).await.unwrap();
+            assert!(session
+                .get_settings()
+                .await
+                .usb_profile_suggestion
+                .is_none());
+            writes.lock().unwrap().clear();
+            session.disconnect_manual().await.unwrap();
+        }
+        let saved =
+            serde_json::to_string(host.saved_settings.lock().unwrap().last().unwrap()).unwrap();
+        let restarted = restart(AppSettings::from_json(&saved).unwrap());
+        for (id, profile, slot) in [("local:1", &ie, 162), ("local:2", &hd, 169)] {
+            let unit = restarted
+                .connect_mode(ConnectMode::Usb)
+                .await
+                .unwrap()
+                .usb_unit
+                .unwrap();
+            restarted
+                .choose_usb_unit(unit.connection, UsbUnitChoice::Later)
+                .await
+                .unwrap();
+            assert!(writes.lock().unwrap().is_empty());
+            let select = |profile_id: &str| {
+                serde_json::from_value(
+                    serde_json::json!({"type":"select", "id":id, "profile_id":profile_id}),
+                )
+                .unwrap()
+            };
+            assert!(restarted
+                .choose_usb_unit(unit.connection, select("stale"))
+                .await
+                .is_err());
+            assert!(writes.lock().unwrap().is_empty());
+            let chosen = restarted
+                .choose_usb_unit(unit.connection, select(&profile.id))
+                .await
+                .unwrap();
+            assert_eq!(
+                (chosen.eq_preset, chosen.master_gain_db),
+                (Some(slot), Some(profile.master_gain_db))
+            );
+            assert_eq!(writes.lock().unwrap().len(), 2);
+            writes.lock().unwrap().clear();
+            restarted.disconnect_manual().await.unwrap();
+        }
+        assert_eq!(host.load_profiles(), vec![ie, hd]);
+    }
+
+    #[tokio::test]
+    async fn changing_and_deleting_a_library_profile_preserves_playback_and_cleans_each_units_preferences(
+    ) {
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let (original, host, _, writes) = btr17_session(serial, None, None);
+        let before = AppSettings::from_json(
+            r#"{
+            "auto_profile_usb_id":null,
+            "usb_profile_slots":{"serial:home":{"ie":162},"local:2":{"ie":169,"hd":163}},
+            "automatic_usb_profiles":{"local:2":"ie"}
+        }"#,
+        )
+        .unwrap();
+        assert!(before.usb_profile_suggestion.is_none());
+        let session = SessionManager::new(
+            before,
+            host.clone(),
+            original.connector.clone(),
+            test_watcher(),
+            Duration::ZERO,
+        );
+        let mut profile = HeadphoneProfile {
+            id: "ie".into(),
+            name: "IE 600".into(),
+            master_gain_db: -2.0,
+            bands: default_flat_bands(),
+            gain: None,
+            dac_filter: None,
+        };
+        session.save_library_profile(profile.clone()).await.unwrap();
+        let unit = session
+            .connect_mode(ConnectMode::Usb)
+            .await
+            .unwrap()
+            .usb_unit
+            .unwrap();
+        assert!(writes.lock().unwrap().is_empty());
+        session
+            .set_automatic_usb_profile(unit.connection, "serial:home", Some(profile.id.clone()))
+            .await
+            .unwrap();
+        session.disconnect_manual().await.unwrap();
+        let playing = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        assert_eq!(playing.eq_preset, Some(162));
+        let unit = playing.usb_unit.as_ref().unwrap();
+        session
+            .set_automatic_usb_profile(unit.connection, "serial:home", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .get_settings()
+                .await
+                .automatic_usb_profile("local:2"),
+            Some("ie")
+        );
+        assert_eq!(
+            session
+                .get_settings()
+                .await
+                .automatic_usb_profile("serial:home"),
+            None
+        );
+        assert!(session
+            .set_automatic_usb_profile(unit.connection, "serial:home", Some("missing".into()))
+            .await
+            .is_err());
+        session
+            .set_automatic_usb_profile(unit.connection, "serial:home", Some(profile.id.clone()))
+            .await
+            .unwrap();
+        let count = writes.lock().unwrap().len();
+        profile.name = "IE 600 updated".into();
+        profile.master_gain_db = -6.0;
+        assert_eq!(
+            session.save_library_profile(profile.clone()).await.unwrap(),
+            vec![profile]
+        );
+        assert_eq!(
+            session
+                .get_settings()
+                .await
+                .automatic_usb_profile("serial:home"),
+            Some("ie")
+        );
+        assert_eq!(
+            session.get_settings().await.assigned_slot("local:2", "ie"),
+            Some(169)
+        );
+        assert!(session
+            .delete_library_profile("ie")
+            .await
+            .unwrap()
+            .is_empty());
+        let settings = host.saved_settings.lock().unwrap().last().unwrap().clone();
+        assert!(settings.automatic_usb_profiles.is_empty());
+        assert_eq!(settings.assigned_slot("serial:home", "ie"), None);
+        assert_eq!(settings.assigned_slot("local:2", "ie"), None);
+        assert_eq!(settings.assigned_slot("local:2", "hd"), Some(163));
+        let state = session.get_state().await;
+        assert_eq!(
+            (state.eq_preset, state.master_gain_db, state.peq_bands),
+            (Some(162), Some(-2.0), playing.peq_bands)
+        );
+        assert_eq!(writes.lock().unwrap().len(), count);
+    }
+
+    #[tokio::test]
+    async fn physical_eq_off_explains_the_skipped_automatic_profile_and_does_not_replay_it() {
+        let switch = Arc::new(AtomicBool::new(false));
+        let serial = DeviceIdentity::from_serial("fiio-btr17", "home");
+        let (original, host, _, writes) =
+            btr17_with_candidates(serial, None, None, Arc::default(), Some(switch.clone()));
+        let settings = AppSettings::from_json(
+            r#"{
+            "automatic_usb_profiles":{"serial:home":"ie"},
+            "usb_profile_slots":{"serial:home":{"ie":162}}
+        }"#,
+        )
+        .unwrap();
+        let session = SessionManager::new(
+            settings,
+            host,
+            original.connector.clone(),
+            test_watcher(),
+            Duration::ZERO,
+        );
+        let profile = HeadphoneProfile {
+            id: "ie".into(),
+            name: "IE 600".into(),
+            master_gain_db: -2.0,
+            bands: default_flat_bands(),
+            gain: None,
+            dac_filter: None,
+        };
+        session.save_library_profile(profile.clone()).await.unwrap();
+        let skipped = session.connect_mode(ConnectMode::Usb).await.unwrap();
+        assert_eq!(
+            skipped.usb_unit.unwrap().automatic_notice.as_deref(),
+            Some("Automatic profile IE 600 skipped because physical EQ is off.")
+        );
+        assert!(writes.lock().unwrap().is_empty());
+        switch.store(true, Ordering::Relaxed);
+        session.poll_once(true).await;
+        assert_eq!(session.get_state().await.eq_enabled, Some(true));
+        assert!(writes.lock().unwrap().is_empty());
+        let manual = session.apply_headphone_profile(profile).await.unwrap();
+        assert_eq!(manual.eq_preset, Some(162));
+        assert!(manual.usb_unit.unwrap().automatic_notice.is_none());
     }
 
     #[tokio::test]
@@ -2540,7 +3066,12 @@ mod tests {
             master_gain_db: -2.0,
         };
         host.profiles.lock().unwrap().push(profile.clone());
-        session.settings.lock().await.auto_profile_usb_id = Some(profile.id.clone());
+        session
+            .settings
+            .lock()
+            .await
+            .automatic_usb_profiles
+            .insert("serial:home-unit".into(), profile.id.clone());
         remember_assignment(&session, "serial:home-unit", &profile.id, 160).await;
         let usb = session.connect_mode(ConnectMode::Usb).await.unwrap();
         assert_eq!(usb.master_gain_db, Some(-2.0));

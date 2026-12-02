@@ -4,6 +4,7 @@ import type { DeviceCatalog, HeadphoneProfile } from "./types";
 
 interface Props {
   unitName: string;
+  automatic?: boolean;
   profile: HeadphoneProfile;
   profiles: HeadphoneProfile[];
   presets: DeviceCatalog["eq_presets"];
@@ -12,14 +13,16 @@ interface Props {
   onApply: (slot: number, previousProfileId: string | null) => void;
 }
 
-export function UsbProfileSlotPicker({ unitName, profile, profiles, presets, assignments, onCancel, onApply }: Props) {
-  const slots = presets.filter((preset) => preset.custom && preset.id >= 160 && preset.id <= 169);
+export function UsbProfileSlotPicker({ unitName, automatic, profile, profiles, presets, assignments, onCancel, onApply }: Props) {
+  const assigned = assignments[profile.id];
+  const slots = presets.filter((preset) => preset.custom && preset.id >= 160 && preset.id <= 169
+    && (assigned === undefined || preset.id === assigned));
   const owners = new Map(Object.entries(assignments).map(([id, slot]) => [slot, id]));
   const [selected, setSelected] = useState<number | null>(null);
   const slot = slots.find((preset) => preset.id === selected)
     ?? slots.find((preset) => !owners.has(preset.id)) ?? slots[0];
   const ownerId = slot ? owners.get(slot.id) : undefined;
-  const ownerName = profiles.find((entry) => entry.id === ownerId)?.name ?? ownerId;
+  const ownerName = ownerId === profile.id ? undefined : profiles.find((entry) => entry.id === ownerId)?.name ?? ownerId;
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current;
@@ -49,8 +52,8 @@ export function UsbProfileSlotPicker({ unitName, profile, profiles, presets, ass
         <button autoFocus className="btn" onClick={onCancel}>Cancel</button>
         <button className="btn btn-primary" disabled={!slot}
           onClick={() => slot && onApply(slot.id, ownerId ?? null)}>
-          {ownerName ? `Transfer ${slot?.label} from ${ownerName} and apply ${profile.name}`
-            : `Apply ${profile.name} to ${slot?.label ?? "slot"}`}
+          {automatic && "Set as automatic and "}{ownerName ? `${automatic ? "transfer" : "Transfer"} ${slot?.label} from ${ownerName} and apply ${profile.name}`
+            : `${automatic ? "apply" : "Apply"} ${profile.name} to ${slot?.label ?? "slot"}`}
         </button>
       </div>
     </dialog>
