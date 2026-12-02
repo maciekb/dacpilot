@@ -250,6 +250,14 @@ impl DesktopHost for TauriDesktopHost {
         profiles::load_profiles(&self.app)
     }
 
+    fn save_profile(&self, profile: HeadphoneProfile) -> Result<Vec<HeadphoneProfile>, String> {
+        profiles::save_profile(&self.app, profile)
+    }
+
+    fn delete_profile(&self, id: &str) -> Result<Vec<HeadphoneProfile>, String> {
+        profiles::delete_profile(&self.app, id)
+    }
+
     fn show_ble_prompt(&self) {
         crate::tray::show_main_window(&self.app);
     }

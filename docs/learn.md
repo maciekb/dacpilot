@@ -14,7 +14,7 @@ On the BTR17, BLE reads battery and Bluetooth telemetry and controls settings su
 
 The app labels a model match and shows its peripheral ID. On the first settings change, check the device and the requested action, then confirm to execute it. The tray, shortcuts and profiles use the same permission. A brief BLE disconnect keeps USB audio and PEQ available. Only the selected BLE source can resume this session's permission. Switching sources, reconnecting USB or restarting the app requires fresh confirmation.
 
-An automatic Headphone Profile can apply USB PEQ immediately. If BLE control is unavailable, the companion panel names the profile and the skipped settings. Once BLE connects, choose **Apply gain**, **Apply DAC filter**, or **Apply gain and DAC filter**, as offered. This sends only those settings and preserves any USB EQ edits. Switching profiles or slots dismisses the previous action. Danger Actions retain their own confirmation.
+If USB PEQ was applied and BLE control was unavailable, the companion panel names the profile and the skipped settings. Once BLE connects, choose **Apply gain**, **Apply DAC filter**, or **Apply gain and DAC filter**, as offered. This sends only those settings and preserves any USB EQ edits. Switching profiles or slots dismisses the previous action. Danger Actions retain their own confirmation.
 
 The [`--transport`](reference/cli.md#--transport) option lets you choose how the CLI opens a connection. On Linux, USB HID access can require the [DacPilot udev rule](../README.md#linux-usb-hid-permissions-udev).
 
@@ -32,11 +32,19 @@ On the BTR17, **Overview**, **Equalizer**, and the tray offer seven factory pres
 
 A **Headphone Profile** saves a set of PEQ bands, master gain, gain, and DAC filter settings locally for a pair of headphones. The desktop app can recall a saved profile from **Overview** and apply the settings available for the connected Device. Use **Save to DAC** in the equalizer when you want to store the current PEQ configuration on a Device that supports that operation.
 
+On a BTR17 without a USB serial number, choose the locally named unit after connecting. Choose **Later** to listen, switch presets, or edit USER slots before identifying it. On first applying a profile, select a USER slot on that unit. An unassigned slot can already contain a curve. Check the slot before confirming that you want to replace the curve for listening.
+
+To keep an edited curve on the BTR17, choose the save action for its slot, for example **Save to USER3**. DacPilot reads the slot, preamp, and bands before sending the request. If another controller changed the curve, you can load the device curve or reapply your draft. A matching readback confirms the active curve. The message **Persistence unconfirmed** means the device has yet to confirm that the curve survives power-off.
+
 ## Sessions and the system tray
 
-The desktop **Session** tracks Device connections and updates Device State. With **Auto-Switch** enabled, the Session can reconnect after a Device disappears or changes Transport. **Settings** also lets you choose a Headphone Profile to apply automatically on a BLE or USB connection.
+The desktop **Session** tracks Device connections and updates Device State. With **Auto-Switch** enabled, the Session can reconnect after a Device disappears or changes Transport. For a connected BTR17, choose its **Automatic USB profile** in **Settings**, or select **Off**. On upgrade, DacPilot offers your previous USB-wide choice and asks you to confirm its USER slot. Other BTR17 units keep their own selections. If physical EQ is off when the unit connects, DacPilot explains the skip. After enabling EQ, apply the profile manually to hear it.
+
+Updating a Headphone Profile keeps its slot assignments. Deleting it clears its assignments and automatic selections across units while preserving the curves on the Devices.
 
 The system tray uses a **Tray Model** built from Device State and your preferences. Its controls let you change available settings, such as gain or EQ preset, without opening the main window.
+
+Choose a name under **Headphone Profiles** in the tray, or use the **Cycle Profile** shortcut. On a BTR17 over USB, both use the same USER slot as **Overview**. If the profile needs a slot, DacPilot opens the picker. Choose **Cancel** to keep listening to the current curve.
 
 ## Device commands
 

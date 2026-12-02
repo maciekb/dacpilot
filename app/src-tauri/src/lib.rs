@@ -143,16 +143,31 @@ fn list_profiles(app: AppHandle) -> Vec<HeadphoneProfile> {
 }
 
 #[tauri::command]
-fn save_profile(
+async fn save_profile(
     profile: HeadphoneProfile,
-    app: AppHandle,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<Vec<HeadphoneProfile>, String> {
-    profiles::save_profile(&app, profile)
+    state.save_library_profile(profile).await
 }
 
 #[tauri::command]
-fn delete_profile(id: String, app: AppHandle) -> Result<Vec<HeadphoneProfile>, String> {
-    profiles::delete_profile(&app, &id)
+async fn delete_profile(
+    id: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<Vec<HeadphoneProfile>, String> {
+    state.delete_library_profile(&id).await
+}
+
+#[tauri::command]
+async fn set_automatic_usb_profile(
+    connection: u64,
+    unit_id: String,
+    profile_id: Option<String>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<AppSettings, String> {
+    state
+        .set_automatic_usb_profile(connection, &unit_id, profile_id)
+        .await
 }
 
 #[tauri::command]
@@ -278,6 +293,7 @@ pub fn run() {
             disconnect_device,
             refresh_state,
             choose_usb_unit,
+            set_automatic_usb_profile,
             discover_ble,
             answer_ble_prompt,
             execute_device_command,

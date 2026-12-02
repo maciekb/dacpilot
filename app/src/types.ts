@@ -172,6 +172,7 @@ export interface UsbUnitSession {
   profile_revision?: number;
   id: string | null;
   deferred: boolean;
+  automatic_notice?: string;
 }
 
 export interface NamedUsbUnit {
@@ -277,6 +278,8 @@ export interface AppSettings {
   shortcut_cycle_profile: string;
   auto_profile_ble_id: string | null;
   auto_profile_usb_id: string | null;
+  usb_profile_suggestion: string | null;
+  automatic_usb_profiles: Record<string, string>;
   named_usb_units: NamedUsbUnit[];
   usb_profile_slots: Record<string, Record<string, number>>;
   protocol_inspector_enabled: boolean;
@@ -382,6 +385,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shortcut_cycle_profile: "CmdOrCtrl+Shift+E",
   auto_profile_ble_id: null,
   auto_profile_usb_id: null,
+  usb_profile_suggestion: null,
+  automatic_usb_profiles: {},
   named_usb_units: [],
   usb_profile_slots: {},
   protocol_inspector_enabled: false,
