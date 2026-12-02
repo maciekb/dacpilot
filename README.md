@@ -56,11 +56,7 @@ The DacPilot window opens on **Overview**. With a DAC connected, choose **Auto C
 Install the frontend dependencies from the [desktop Quick Start](#desktop-app-tauri-v2), then run the checks from the repository root.
 
 ```sh
-pnpm --dir app test
-pnpm --dir app build
-cargo test --workspace
-cargo build --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+./scripts/check.sh
 python3 scripts/check-docs.py --cli target/debug/dacpilot
 ```
 

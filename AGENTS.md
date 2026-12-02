@@ -38,12 +38,7 @@ Cross-platform desktop monitor and controller (Tauri v2 + Rust + React/TS) for U
 
 - **macOS Homebrew Rust**: `rustup`/`cargo`/`rustc` are keg-only at `/opt/homebrew/opt/rustup/bin`. Prepend it to `PATH` when invoking `cargo` or `pnpm tauri`.
 - **pnpm build scripts**: `app/pnpm-workspace.yaml` uses `allowBuilds` for `esbuild`.
-- **Done criteria** — every code change must leave all five green:
-  1. `PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo test --workspace`
-  2. `PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo build --workspace`
-  3. `PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo clippy --workspace --all-targets -- -D warnings`
-  4. `pnpm --dir app test`
-  5. `pnpm --dir app build`
+- Before marking a code change complete, run [`./scripts/check.sh`](scripts/check.sh) and verify that it passes.
 
 ## Frontend styling (`app/src/styles.css`)
 
