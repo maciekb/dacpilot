@@ -63,6 +63,15 @@ async fn disconnect_device(state: State<'_, Arc<SessionManager>>) -> Result<Devi
 }
 
 #[tauri::command]
+async fn choose_usb_unit(
+    connection: u64,
+    choice: session::UsbUnitChoice,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.choose_usb_unit(connection, choice).await
+}
+
+#[tauri::command]
 async fn discover_ble(
     generation: u64,
     selection: Option<String>,
@@ -235,6 +244,7 @@ pub fn run() {
             connect_device,
             disconnect_device,
             refresh_state,
+            choose_usb_unit,
             discover_ble,
             answer_ble_prompt,
             execute_device_command,

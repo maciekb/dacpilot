@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 
 import { PeqEditor } from "./PeqEditor";
 import { App } from "./App";
-import type { DacClient } from "./dacClient";
+import type { DacClient, UsbUnitChoice } from "./dacClient";
 import {
   DEFAULT_SETTINGS,
   EMPTY_CATALOG,
@@ -141,6 +141,16 @@ class FakeDacClient implements DacClient {
     this.state = { ...EMPTY_STATE };
     return this.state;
   }
+  chooseUsbUnit = vi.fn(async (connection: number, choice: UsbUnitChoice) => {
+    let id = choice.type === "select" ? choice.id : null;
+    if (choice.type === "add") {
+      id = "local:1";
+      this.settings = { ...this.settings, named_usb_units: [...this.settings.named_usb_units, { id, name: choice.name }] };
+      this.settingsListener?.(this.settings);
+    }
+    this.state = { ...this.state, usb_unit: { connection, deferred: choice.type === "later", id } };
+    return this.state;
+  });
   discoverBle = vi.fn(async (_generation: number, _selection: string | null) => this.state);
   answerBlePrompt = vi.fn(async (_generation: number, _token: number, _id: string, _allow: boolean) => {});
   async refreshState() {
@@ -203,8 +213,10 @@ class FakeDacClient implements DacClient {
   async onDeviceState() {
     return () => {};
   }
-  async onAppSettings() {
-    return () => {};
+  settingsListener?: (settings: AppSettings) => void;
+  async onAppSettings(listener: (settings: AppSettings) => void) {
+    this.settingsListener = listener;
+    return () => { this.settingsListener = undefined; };
   }
   async onNowPlaying() {
     return () => {};
@@ -242,6 +254,50 @@ describe("App over DacClient seam", () => {
     fireEvent.click(screen.getByRole("button", { name: "Enable control and set volume to 22" }));
     expect(client.answerBlePrompt).toHaveBeenCalledWith(9, 17, first.id, true);
     expect(client.commands).toHaveLength(0);
+  });
+
+  it("adds a named BTR17 and prompts again on USB reconnect", async () => {
+    const usb: DeviceState = {
+      ...EMPTY_STATE, connected: true, transport: "usb_hid", driver_id: "fiio-btr17",
+      model: "FiiO BTR17", capabilities: makeUsbCapabilities(),
+      usb_unit: { connection: 7, id: null, deferred: false },
+    };
+    const client = new FakeDacClient(usb);
+    render(<App client={client} />);
+    const add = await screen.findByRole("button", { name: "Add and use unit" });
+    expect((add as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "New BTR17 name" }), { target: { value: "Home BTR17" } });
+    fireEvent.click(add);
+    expect(await screen.findByText("Connected unit: Home BTR17")).toBeTruthy();
+    expect(client.chooseUsbUnit).toHaveBeenLastCalledWith(7, { type: "add", name: "Home BTR17" });
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    const connect = await screen.findByRole("button", { name: "USB" });
+    client.connectDevice = async () => ({ ...usb, usb_unit: { connection: 9, deferred: false, id: null } });
+    fireEvent.click(connect);
+    expect(await screen.findByRole("button", { name: "Use Home BTR17" })).toBeTruthy();
+    expect(screen.queryByText("Connected unit: Home BTR17")).toBeNull();
+    expect(client.commands).toHaveLength(0);
+  });
+
+  it("can defer identification, use the preset control, and return to choose the connected BTR17", async () => {
+    const client = new FakeDacClient({
+      ...EMPTY_STATE, connected: true, transport: "usb_hid", driver_id: "fiio-btr17",
+      model: "FiiO BTR17", capabilities: makeUsbCapabilities(), eq_preset: 160, eq_enabled: true,
+      usb_unit: { connection: 7, id: null, deferred: false },
+    });
+    client.settings.named_usb_units = [
+      { id: "local:1", name: "Home BTR17" }, { id: "local:2", name: "Office BTR17" },
+    ];
+    render(<App client={client} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Later" }));
+    const reopen = await screen.findByRole("button", { name: "Choose BTR17 unit" });
+    expect(screen.queryByRole("button", { name: "Use Home BTR17" })).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "USB PEQ Preset" }), { target: { value: "2" } });
+    await waitFor(() => expect(client.commands).toEqual([{ type: "set_eq_preset", id: 2 }]));
+    fireEvent.click(reopen);
+    fireEvent.click(await screen.findByRole("button", { name: "Use Office BTR17" }));
+    expect(await screen.findByText("Connected unit: Office BTR17")).toBeTruthy();
+    expect(client.chooseUsbUnit).toHaveBeenLastCalledWith(7, { type: "select", id: "local:2" });
   });
 
   it("shows the selected USB slot separately from the BTR17 EQ power state", async () => {

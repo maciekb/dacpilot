@@ -193,8 +193,8 @@ impl DesktopHost for TauriDesktopHost {
         let _ = self.app.emit(EVENT_NOW_PLAYING, now_playing);
     }
 
-    fn save_settings(&self, settings: &AppSettings) {
-        save_settings(&self.app, settings);
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        save_settings(&self.app, settings)
     }
 
     fn apply_autostart(&self, enabled: bool) -> Result<bool, String> {

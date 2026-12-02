@@ -16,6 +16,8 @@ import type {
 
 export type ConnectMode = "auto" | "ble" | "usb";
 
+export type UsbUnitChoice = { type: "select"; id: string } | { type: "add"; name: string } | { type: "later" };
+
 export interface PeqTarget {
   generation: number;
   preset: number | null;
@@ -33,6 +35,7 @@ export interface DacClient {
   connectDevice(mode: ConnectMode): Promise<DeviceState>;
   disconnectDevice(): Promise<DeviceState>;
   refreshState(): Promise<DeviceState>;
+  chooseUsbUnit(connection: number, choice: UsbUnitChoice): Promise<DeviceState>;
   discoverBle(generation: number, selection: string | null): Promise<DeviceState>;
   answerBlePrompt(generation: number, token: number, id: string, allow: boolean): Promise<void>;
   executeCommand(command: DeviceCommand, target?: PeqTarget): Promise<DeviceState>;
@@ -64,6 +67,7 @@ export function createTauriDacClient(): DacClient {
     setAppSettings: (settings) => invoke<AppSettings>("set_app_settings", { settings }),
     connectDevice: (mode) => invoke<DeviceState>("connect_device", { mode }),
     disconnectDevice: () => invoke<DeviceState>("disconnect_device"),
+    chooseUsbUnit: (connection, choice) => invoke("choose_usb_unit", { connection, choice }),
     discoverBle: (generation, selection) => invoke("discover_ble", { generation, selection }),
     answerBlePrompt: (generation, token, id, allow) => invoke("answer_ble_prompt", { generation, token, id, allow }),
     refreshState: () => invoke<DeviceState>("refresh_state"),
