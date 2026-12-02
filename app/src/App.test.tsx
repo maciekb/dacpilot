@@ -143,6 +143,7 @@ class FakeDacClient implements DacClient {
   }
   discoverBle = vi.fn(async (_generation: number, _selection: string | null) => this.state);
   answerBlePrompt = vi.fn(async (_generation: number, _token: number, _id: string, _allow: boolean) => {});
+  completeProfileSettings = vi.fn(async () => this.state);
   async refreshState() {
     return this.state;
   }
@@ -242,6 +243,34 @@ describe("App over DacClient seam", () => {
     fireEvent.click(screen.getByRole("button", { name: "Enable control and set volume to 22" }));
     expect(client.answerBlePrompt).toHaveBeenCalledWith(9, 17, first.id, true);
     expect(client.commands).toHaveLength(0);
+  });
+
+  it("offers only the skipped DAC filter when the BLE companion is linked", async () => {
+    const peer = { name: "BTR17", id: "ble-one" };
+    const pending = { id: "ie-600", name: "IE 600", gain: null, dac_filter: 0 };
+    const initial: DeviceState = {
+      ...EMPTY_STATE, connected: true, transport: "usb_hid", session_generation: 9,
+      driver_id: "fiio-btr17", eq_preset: 162, capabilities: makeBleCapabilities(),
+      ble_companion: { candidates: [], selected: null, verified: false,
+        write_confirmed: false, prompt: null, partial_profile: pending },
+    };
+    const client = new FakeDacClient(initial);
+    const applyProfile = vi.spyOn(client, "applyProfile");
+    const view = render(<App client={client} />);
+    expect(await screen.findByText("USB EQ applied for IE 600. Skipped DAC filter.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply DAC filter" })).toBeNull();
+    view.unmount();
+
+    client.state = { ...initial, ble_control_linked: true, ble_companion: {
+      ...initial.ble_companion!, selected: peer, candidates: [peer],
+    }};
+    render(<App client={client} />);
+    const action = await screen.findByRole("button", { name: "Apply DAC filter" });
+    fireEvent.click(action);
+    expect(client.completeProfileSettings).toHaveBeenCalledWith(
+      { generation: 9, preset: 162 }, "ie-600",
+    );
+    expect(applyProfile).not.toHaveBeenCalled();
   });
 
   it("shows the selected USB slot separately from the BTR17 EQ power state", async () => {

@@ -144,6 +144,15 @@ async fn apply_profile(
 }
 
 #[tauri::command]
+async fn complete_profile_settings(
+    target: session::PeqTarget,
+    profile_id: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<DeviceState, String> {
+    state.complete_profile_settings(target, &profile_id).await
+}
+
+#[tauri::command]
 async fn get_now_playing(
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<Option<NowPlayingInfo>, String> {
@@ -246,6 +255,7 @@ pub fn run() {
             save_profile,
             delete_profile,
             apply_profile,
+            complete_profile_settings,
             get_now_playing,
             get_protocol_trace,
             clear_protocol_trace,
