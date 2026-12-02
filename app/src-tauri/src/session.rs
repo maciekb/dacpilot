@@ -2014,6 +2014,11 @@ impl SessionManager {
                         },
                     );
                     if same_usb {
+                        device.last_applied_profile = None;
+                        if let Some(unit) = &mut device.state.usb_unit {
+                            unit.profile_revision += 1;
+                            unit.automatic_notice = None;
+                        }
                         device.state.usb_profile_readback = None;
                         device.state.eq_preset = None;
                         device.state.eq_enabled = None;
@@ -3262,14 +3267,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Enable EQ"));
             assert!(session
-                .assign_and_apply_profile(
-                    profile.clone(),
-                    Some(PeqTarget {
-                        generation: home.session_generation,
-                        preset: home.eq_preset
-                    }),
-                    None
-                )
+                .assign_and_apply_profile(profile.clone(), Some(PeqTarget::from_state(&home)), None)
                 .await
                 .is_err());
             let on = identify(
